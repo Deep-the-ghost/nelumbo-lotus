@@ -1,10 +1,70 @@
-// Custom GLSL ES 3.00 shaders for the Lotus in Numerals WebGL2 engine.
-// Includes:
-//  1) Backdrop atmosphere shader (multi-radial moonlit pond gradient + dither)
-//  2) Main SDF numeral shader (GPU hinged bloom, subsurface scattering, Fresnel,
-//     3 live OKLCH-calibrated palettes, mathematical digit cycling, water reflection mode)
-//  3) Luminous additive ambient shader (pollen, dew sparkles, caustics, depth mist)
-//  4) HDR Bloom bright-pass, separable Gaussian blur, ACES filmic composite + grain
+// Pure GPU-procedural GLSL ES 3.00 shaders for Nelumbo (Heaven Edition).
+// Generates 2.26M unique + 220k reflected (~2.48M rendered) 3D digits via gl_VertexID.
+// Monochromatic sacred lotus palette (deep velvet mulberry-rose -> sakura -> celestial pearl-ivory).
+// Seamless optical crossfade: silky solid lotus from afar -> razor-sharp SDF digits 0–9 when zoomed in.
+
+const GLSL_COMMON = `
+const float PI = 3.14159265359;
+const float TAU = 6.28318530718;
+const float GOLDEN_ANGLE = 2.39996322973;
+
+float hash11(float p) {
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+
+vec2 hash21(float p) {
+  vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+// Perceptually crafted single-hue sacred lotus rose ramp (LINEAR light, ZERO green/gold/blue/red!)
+vec3 lotusRamp(float t) {
+  float x = clamp(t, 0.0, 1.0);
+  vec3 c0 = vec3(0.018, 0.0028, 0.0085); // deep velvet wine-mulberry shadow
+  vec3 c1 = vec3(0.088, 0.014, 0.036);   // dark lotus rosewood
+  vec3 c2 = vec3(0.285, 0.056, 0.125);   // antique dusty mulberry-rose
+  vec3 c3 = vec3(0.605, 0.178, 0.312);   // rich sakura lotus pink
+  vec3 c4 = vec3(0.865, 0.425, 0.568);   // luminous sacred blush
+  vec3 c5 = vec3(0.985, 0.725, 0.805);   // ethereal rose-quartz
+  vec3 c6 = vec3(1.18, 0.98, 1.04);      // celestial heaven pearl-ivory (HDR)
+
+  if (x < 0.18) return mix(c0, c1, x / 0.18);
+  if (x < 0.36) return mix(c1, c2, (x - 0.18) / 0.18);
+  if (x < 0.56) return mix(c2, c3, (x - 0.36) / 0.20);
+  if (x < 0.74) return mix(c3, c4, (x - 0.56) / 0.18);
+  if (x < 0.89) return mix(c4, c5, (x - 0.74) / 0.15);
+  return mix(c5, c6, (x - 0.89) / 0.11);
+}
+
+vec3 stemSway(float y, float t, float motion) {
+  float h = clamp((y + 0.15) / 2.95, 0.0, 1.35);
+  float s = h * h;
+  return vec3(
+    sin(t * 0.46) * 0.075 * s + sin(t * 0.92 + y * 0.6) * 0.018 * s,
+    0.0,
+    cos(t * 0.34) * 0.052 * s
+  ) * motion;
+}
+
+vec3 mainStemSpine(float t) {
+  float y = mix(-2.2, 2.75, t);
+  float x = sin(t * PI * 1.12) * 0.14 - sin(t * 2.1) * 0.04;
+  float z = cos(t * PI * 0.92) * 0.08 - 0.05;
+  return vec3(x, y, z);
+}
+
+// Compute smooth digit cycling across Pi/Phi/Fibonacci harmonic waves
+float pickDigit(float seed, float vCoord, float time, float motion) {
+  float base = floor(fract(seed * 73.173) * 10.0);
+  float wave = floor(time * 0.45 * motion + seed * 17.0 - vCoord * 4.0);
+  float flip = step(0.86, fract(sin(seed * 127.1 + floor(time * 0.35 * motion)) * 43758.5453));
+  return mod(base + wave * flip, 10.0);
+}
+`;
 
 export const BACKDROP_VERT = `#version 300 es
 precision highp float;
@@ -24,10 +84,9 @@ out vec4 outColor;
 
 uniform float uTime;
 uniform float uBloom;
-uniform float uElevation; // camera pitch factor (0 low under leaves -> 1 overhead)
-uniform vec3 uThemeWeights; // x: Nocturne, y: Blueprint, z: Porcelain
+uniform float uElevation;
 
-float hash21(vec2 p) {
+float hash21f(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
@@ -35,708 +94,849 @@ float hash21(vec2 p) {
 
 void main() {
   vec2 uv = vUv;
-  float drift = sin(uTime * 0.08) * 0.03;
+  float drift = sin(uTime * 0.07) * 0.028;
 
-  // Nocturne — Velvet deep abyssal teal-slate pond sky (LINEAR light)
-  vec3 nDeep = vec3(0.0006, 0.0016, 0.0032);
-  vec3 nHorizon = vec3(0.0028, 0.0074, 0.0132);
-  vec3 nMoon = vec3(0.014, 0.028, 0.040);
-  vec3 nRose = vec3(0.028, 0.007, 0.017);
-  float hBand = exp(-pow((uv.y - (0.44 + uElevation * 0.12)) * 2.4, 2.0));
-  float moonSpot = exp(-dot((uv - vec2(0.55 + drift, 0.56)) * vec2(1.2, 1.5), (uv - vec2(0.55 + drift, 0.56)) * vec2(1.2, 1.5)) * 2.8);
-  float bloomWarmth = exp(-dot((uv - vec2(0.52, 0.50)) * vec2(1.4, 1.5), (uv - vec2(0.52, 0.50)) * vec2(1.4, 1.5)) * 4.0) * uBloom;
-  vec3 colNocturne = mix(nDeep, nHorizon, clamp(uv.y * 0.55 + hBand * 0.72, 0.0, 1.0));
-  colNocturne += nMoon * moonSpot * 0.58;
-  colNocturne += nRose * bloomWarmth * 0.28;
+  // Heavenly James Turrell rose-quartz sanctuary (single monochromatic hue family!)
+  vec3 nadir = vec3(0.015, 0.0024, 0.0072);      // deep wine-rose pond abyss
+  vec3 horizon = vec3(0.115, 0.026, 0.056);      // velvety dusty rose horizon
+  vec3 midCloud = vec3(0.320, 0.098, 0.175);     // warm luminous rose mist
+  vec3 heavenHalo = vec3(0.760, 0.425, 0.540);   // soft celestial pink light halo
+  vec3 zenithGlow = vec3(0.960, 0.785, 0.855);   // pure heavenly rose-ivory rays
 
-  // Blueprint — Architectural Prussian slate drafting plate (LINEAR light)
-  vec3 bDeep = vec3(0.0014, 0.0052, 0.0145);
-  vec3 bMid = vec3(0.0048, 0.0155, 0.0345);
-  vec3 bGlow = vec3(0.014, 0.040, 0.072);
-  vec3 colBlueprint = mix(bDeep, bMid, hBand * 0.75 + uv.y * 0.25);
-  colBlueprint += bGlow * moonSpot * 0.52;
-  // Subtle architectural grid watermark in background
-  vec2 gUv = uv * vec2(16.0, 9.0);
-  vec2 grid = abs(fract(gUv - 0.5) - 0.5) / max(fwidth(gUv), vec2(0.001));
-  float gLine = 1.0 - min(min(grid.x, grid.y), 1.0);
-  colBlueprint += vec3(0.012, 0.032, 0.056) * gLine * 0.38;
+  float hBand = exp(-pow((uv.y - (0.42 + uElevation * 0.10)) * 2.15, 2.0));
+  vec2 haloCenter = vec2(0.50 + drift, 0.66 - uElevation * 0.08);
+  float haloDist = length((uv - haloCenter) * vec2(0.92, 1.15));
+  float halo = exp(-haloDist * haloDist * 3.1);
+  float innerGlow = exp(-haloDist * haloDist * 11.0) * (0.45 + 0.55 * uBloom);
 
-  // Porcelain — Warm alabaster botanical print paper (LINEAR light)
-  vec3 pBase = vec3(0.865, 0.842, 0.798);
-  vec3 pWarm = vec3(0.920, 0.900, 0.864);
-  vec3 pEdge = vec3(0.775, 0.742, 0.692);
-  float pVig = smoothstep(0.15, 1.1, length((uv - 0.5) * vec2(1.1, 1.0)));
-  vec3 colPorcelain = mix(pWarm, pBase, smoothstep(0.1, 0.9, uv.y));
-  colPorcelain = mix(colPorcelain, pEdge, pVig * 0.65);
+  // Ethereal soft celestial sunbeams radiating delicately from above
+  vec2 rayVec = uv - vec2(0.50 + drift * 0.6, 1.18);
+  float ang = atan(rayVec.x, -rayVec.y);
+  float rays = pow(max(0.0, 0.5 + 0.5 * cos(ang * 7.0 + uTime * 0.08)), 4.0) * smoothstep(0.0, 1.0, uv.y) * exp(-abs(rayVec.x) * 1.4);
+  float rays2 = pow(max(0.0, 0.5 + 0.5 * cos(ang * 13.0 - uTime * 0.05 + 1.2)), 5.0) * smoothstep(0.1, 1.0, uv.y);
 
-  vec3 col = colNocturne * uThemeWeights.x
-           + colBlueprint * uThemeWeights.y
-           + colPorcelain * uThemeWeights.z;
+  vec3 col = mix(nadir, horizon, smoothstep(0.0, 0.52, uv.y));
+  col = mix(col, midCloud, hBand * 0.62 + smoothstep(0.45, 1.0, uv.y) * 0.55);
+  col += heavenHalo * halo * 0.42;
+  col += zenithGlow * innerGlow * 0.34;
+  col += zenithGlow * (rays * 0.16 + rays2 * 0.08);
 
-  // Tiny anti-banding dither (critical for silky dark gradients!)
-  col += (hash21(gl_FragCoord.xy + fract(uTime * 0.01)) - 0.5) * mix(0.0008, 0.004, uThemeWeights.z);
+  // Subtle soft vignette in deep wine-mulberry keeps center radiant
+  float vig = smoothstep(1.15, 0.32, length((uv - 0.5) * vec2(1.05, 1.0)));
+  col *= mix(0.62, 1.0, vig);
+
+  // Clean anti-banding dither
+  col += (hash21f(gl_FragCoord.xy + fract(uTime * 0.01)) - 0.5) * 0.0022;
   outColor = vec4(col, 1.0);
 }
 `;
 
-export const NUMERAL_VERT = `#version 300 es
+// -----------------------------------------------------------------------------
+// PASS 1: 1,120,000 petal & sepal digits (64 petals × 17,500 across 6 series!)
+// -----------------------------------------------------------------------------
+export const PETALS_VERT = `#version 300 es
 precision highp float;
-
-// Unit quad corner (-0.5..+0.5)
-layout(location = 0) in vec2 aCorner;
-// Per-instance attributes (divisor = 1)
-layout(location = 1) in vec3 aPos;
-layout(location = 2) in vec3 aNormal;
-layout(location = 3) in vec3 aTangent;
-layout(location = 4) in vec4 aMeta;    // (partType, size, vCoord, uCoord)
-layout(location = 5) in vec4 aPivot;   // (pivotX, pivotY, pivotZ, azimuth)
-layout(location = 6) in vec4 aAnim;    // (digitSeed, openAngle, closedAngle, phase)
-layout(location = 7) in vec4 aExtra;   // (whorlNorm, digitCode, toneBias, specialFlag)
-layout(location = 8) in vec4 aMisc;    // (curlAmount, twistAngle, auxParam)
-
-uniform mat4 uViewProj;
-uniform vec3 uCamPos;
-uniform float uTime;
-uniform float uMotion;       // 0.0 if prefers-reduced-motion else 1.0
-uniform float uBloom;        // 0.0 closed bud -> 1.0 full bloom
-uniform float uIsReflection; // 0.0 normal pass, 1.0 planar mirrored water reflection
-uniform float uDensityScale; // subtle scale boost / trim from user studio control
-uniform int uGlyphMode;      // 0: digits 0-9, 1: binary 0-1, 2: fibonacci 1/2/3/5/8, 3: primes 2/3/5/7
-uniform float uFocusDist;
-
-out vec2 vCorner;
-out float vDigit;
-out vec3 vWorldPos;
-out vec3 vNormal;
-out float vPart;
-out float vVCoord;
-out float vUCoord;
-out float vWhorl;
-out float vToneBias;
-out float vFlag;
-out float vSeed;
-out float vBloomLocal;
-out float vCamDist;
-out float vGraze;
-
-vec3 swayOffset(float y, float t, float motion) {
-  float h = clamp((y + 0.2) / 2.25, 0.0, 1.25);
-  float s = h * h;
-  return vec3(
-    sin(t * 0.58) * 0.055 * s + sin(t * 1.15 + y * 0.7) * 0.015 * s,
-    0.0,
-    cos(t * 0.43) * 0.038 * s
-  ) * motion;
-}
-
-float chooseDigit(float rawDigit, float seed, float vCoord, float phase, float time, float motion, int mode) {
-  // Subtle mathematical shimmer wave traveling base-to-tip
-  float cycle = floor(time * 0.85 * motion + seed * 19.0 - vCoord * 3.5 + phase * 0.6);
-  float d = mod(rawDigit + max(0.0, mod(cycle, 10.0)) * step(0.84, fract(sin(seed * 91.7 + floor(time * 0.65 * motion)) * 43758.5)), 10.0);
-
-  if (mode == 1) {
-    return mod(floor(d), 2.0);
-  } else if (mode == 2) {
-    float idx = mod(floor(d), 5.0);
-    if (idx < 0.5) return 1.0;
-    if (idx < 1.5) return 2.0;
-    if (idx < 2.5) return 3.0;
-    if (idx < 3.5) return 5.0;
-    return 8.0;
-  } else if (mode == 3) {
-    float idx = mod(floor(d), 4.0);
-    if (idx < 0.5) return 2.0;
-    if (idx < 1.5) return 3.0;
-    if (idx < 2.5) return 5.0;
-    return 7.0;
-  }
-  return clamp(floor(d), 0.0, 9.0);
-}
-
-void main() {
-  float partType = aMeta.x;
-  float size = aMeta.y * uDensityScale;
-  float vCoord = aMeta.z;
-  float uCoord = aMeta.w;
-  float az = aPivot.w;
-  float seed = aAnim.x;
-  float openAngle = aAnim.y;
-  float closedAngle = aAnim.z;
-  float phase = aAnim.w;
-  float whorlNorm = aExtra.x;
-  float digitCode = aExtra.y;
-  float toneBias = aExtra.z;
-  float flag = aExtra.w;
-  float curlAmount = aMisc.x;
-  float twistAngle = aMisc.y;
-
-  vec3 worldPos;
-  vec3 worldN;
-  vec3 worldT;
-  float localBloom = 1.0;
-
-  if (partType < 1.5) {
-    // PETAL (0) or STAMEN (1): GPU hinged bloom articulation around receptacle ring!
-    float isStamen = step(0.5, partType);
-    // Natural outer-to-inner botanical bloom wave with subtle golden-angle stagger
-    float delay = mix(whorlNorm * 0.44, 0.52 + (whorlNorm - 0.72) * 0.45, isStamen);
-    delay += (sin(az * 2.0 + phase) * 0.035 + 0.035);
-    float raw = clamp((uBloom - delay * 0.62) / max(0.2, 1.0 - delay * 0.62), 0.0, 1.0);
-    // Smooth organic deceleration with subtle breath
-    localBloom = mix(raw * raw * (3.0 - 2.0 * raw), 1.0 - pow(1.0 - raw, 3.0), 0.42);
-
-    float breath = (sin(uTime * 0.92 + phase + az * 1.5) * 0.024 + sin(uTime * 1.65 + vCoord * 2.4 + phase) * 0.012) * uMotion * (0.35 + 0.65 * localBloom);
-    float reflex = curlAmount * localBloom * pow(max(vCoord, 0.0), 2.35);
-    float theta = mix(closedAngle, openAngle, localBloom) + breath + reflex;
-
-    // Slight tip peeling outward on outer/mid whorls as they open
-    vec3 lp = aPos;
-    lp.z += curlAmount * 0.20 * localBloom * pow(max(vCoord, 0.0), 2.6);
-
-    float ct = cos(theta), st = sin(theta);
-    // Hinge rotation: tilts +Y upward into +Z outward radial
-    vec3 rp = vec3(lp.x, lp.y * ct - lp.z * st, lp.y * st + lp.z * ct);
-    vec3 rn = vec3(aNormal.x, aNormal.y * ct - aNormal.z * st, aNormal.y * st + aNormal.z * ct);
-    vec3 rt = vec3(aTangent.x, aTangent.y * ct - aTangent.z * st, aTangent.y * st + aTangent.z * ct);
-
-    // Subtle organic petal twist around vertical axis
-    float cw = cos(twistAngle), sw = sin(twistAngle);
-    rp = vec3(rp.x * cw - rp.z * sw, rp.y, rp.x * sw + rp.z * cw);
-    rn = vec3(rn.x * cw - rn.z * sw, rn.y, rn.x * sw + rn.z * cw);
-    rt = vec3(rt.x * cw - rt.z * sw, rt.y, rt.x * sw + rt.z * cw);
-
-    // Map local (T, Y, R) into world space around pivot azimuth
-    float ca = cos(az), sa = sin(az);
-    vec3 R = vec3(ca, 0.0, sa);
-    vec3 T = vec3(-sa, 0.0, ca);
-
-    worldPos = aPivot.xyz + T * rp.x + vec3(0.0, rp.y, 0.0) + R * rp.z;
-    worldPos += swayOffset(worldPos.y, uTime, uMotion);
-    worldN = normalize(T * rn.x + vec3(0.0, rn.y, 0.0) + R * rn.z);
-    worldT = normalize(T * rt.x + vec3(0.0, rt.y, 0.0) + R * rt.z);
-  } else if (partType < 2.5) {
-    // SEED POD (2): gently sways attached to stem apex
-    worldPos = aPos + swayOffset(aPos.y, uTime, uMotion);
-    worldN = normalize(aNormal);
-    worldT = normalize(aTangent);
-    localBloom = uBloom;
-  } else if (partType < 3.5) {
-    // STEM / PETIOLE / ROOT (3): sways smoothly from base into head
-    worldPos = aPos + swayOffset(aPos.y, uTime, uMotion);
-    worldN = normalize(aNormal);
-    worldT = normalize(aTangent);
-    localBloom = uBloom;
-  } else if (partType < 4.5) {
-    // LOTUS PADS (4): gentle pond bobbing & edge flutter
-    float bob = sin(uTime * 0.72 + phase) * 0.028 * uMotion;
-    float edgeWave = sin(uTime * 1.15 + az * 3.0 + phase) * 0.018 * pow(vCoord, 1.8) * uMotion;
-    worldPos = aPos + vec3(0.0, bob + edgeWave, 0.0);
-    if (whorlNorm > 0.5) {
-      // Aerial elevated pads sway gently with wind
-      worldPos += swayOffset(aPos.y * 0.65, uTime * 0.9, uMotion) * 0.6;
-    }
-    worldN = normalize(aNormal);
-    worldT = normalize(aTangent);
-    localBloom = uBloom;
-  } else {
-    // WATER RIPPLES (5): concentric expanding geodesic wave rings
-    float rad = aMisc.z;
-    float wave1 = sin(rad * 2.8 - uTime * 1.65 * uMotion) * 0.024 * exp(-rad * 0.14);
-    float wave2 = sin(rad * 5.2 - uTime * 2.35 * uMotion + az * 2.0) * 0.008 * exp(-rad * 0.18);
-    float bloomPulse = sin(rad * 2.0 - uBloom * 8.0) * 0.018 * exp(-rad * 0.22) * (1.0 - abs(uBloom * 2.0 - 1.0));
-    worldPos = aPos + vec3(0.0, wave1 + wave2 + bloomPulse, 0.0);
-    worldN = normalize(vec3(-cos(az) * (wave1 * 1.8), 1.0, -sin(az) * (wave1 * 1.8)));
-    worldT = normalize(aTangent);
-    localBloom = uBloom;
-  }
-
-  // Planar water reflection flip & concentric ripple distortion
-  if (uIsReflection > 0.5) {
-    if (worldPos.y < 0.01 || partType > 4.5) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // clip below water & skip water plane
-      return;
-    }
-    float distR = length(worldPos.xz);
-    float rip = sin(distR * 4.5 - uTime * 1.9 * uMotion) * 0.032 + cos(worldPos.z * 6.0 + uTime * 1.4 * uMotion) * 0.018;
-    worldPos.x += rip * (0.4 + 0.6 * clamp(worldPos.y * 0.4, 0.0, 1.0));
-    worldPos.z += rip * 0.7;
-    worldPos.y = -worldPos.y * 0.96 - 0.015;
-    worldN = vec3(worldN.x, -worldN.y, worldN.z);
-  }
-
-  // Orientation basis: surface-tangent digits with slight camera-facing lift at extreme grazing angles!
-  vec3 toCam = normalize(uCamPos - worldPos);
-  vec3 rawCamRight = cross(vec3(0.0, 1.0, 0.0), toCam);
-  float camRightLen = length(rawCamRight);
-  vec3 camRight = camRightLen > 0.01 ? rawCamRight / camRightLen : vec3(1.0, 0.0, 0.0);
-  vec3 camUp = normalize(cross(toCam, camRight));
-
-  vec3 quadRight;
-  vec3 quadUp;
-  float ndotv = dot(worldN, toCam);
-  float absNV = abs(ndotv);
-  // Flip normal for double-sided readability & lighting when viewed from underneath leaves / inside petals
-  vec3 effN = ndotv < 0.0 ? -worldN : worldN;
-
-  if (partType > 0.5 && partType < 1.5) {
-    // Stamens & anthers billboard cleanly so golden pollen crown gleams from every angle!
-    quadRight = camRight;
-    quadUp = camUp;
-  } else if (partType > 4.5) {
-    // Water ripples lie flat along the pond plane facing up
-    quadUp = normalize(worldT);
-    vec3 rawWR = cross(quadUp, worldN);
-    quadRight = length(rawWR) > 0.01 ? normalize(rawWR) : camRight;
-    if (dot(quadRight, camRight) < 0.0) quadRight = -quadRight;
-  } else {
-    // Surface-aligned digits curving sculpturally around petals, leaves, stem & seed pod!
-    vec3 surfUp = normalize(worldT);
-    vec3 rawSR = cross(surfUp, effN);
-    vec3 surfRight = length(rawSR) > 0.01 ? normalize(rawSR) : camRight;
-    // At razor-thin grazing edges, smoothly blend partially toward billboard so silhouettes never vanish!
-    float grazeLift = smoothstep(0.32, 0.02, absNV) * 0.48;
-    quadRight = normalize(mix(surfRight, camRight, grazeLift));
-    quadUp = normalize(mix(surfUp, camUp, grazeLift));
-  }
-
-  float camDist = length(uCamPos - worldPos);
-  // Subtle optical depth-of-field bokeh softening size swell away from focal plane
-  float coc = clamp(abs(camDist - uFocusDist) / 9.5, 0.0, 1.0);
-  float finalSize = size * (1.0 + coc * 0.14);
-  if (partType > 0.5 && partType < 1.5 && flag > 3.5) {
-    finalSize *= 1.12;
-  }
-
-  vec3 offset = quadRight * (aCorner.x * finalSize) + quadUp * (aCorner.y * finalSize);
-  vec3 finalPos = worldPos + offset;
-
-  vCorner = aCorner;
-  vDigit = chooseDigit(digitCode, seed, vCoord, phase, uTime, uMotion, uGlyphMode);
-  vWorldPos = worldPos;
-  vNormal = effN;
-  vPart = partType;
-  vVCoord = vCoord;
-  vUCoord = uCoord;
-  vWhorl = whorlNorm;
-  vToneBias = toneBias;
-  vFlag = flag;
-  vSeed = seed;
-  vBloomLocal = localBloom;
-  vCamDist = camDist;
-  vGraze = absNV;
-
-  gl_Position = uViewProj * vec4(finalPos, 1.0);
-}
-`;
-
-export const NUMERAL_FRAG = `#version 300 es
-precision highp float;
-
-in vec2 vCorner;
-in float vDigit;
-in vec3 vWorldPos;
-in vec3 vNormal;
-in float vPart;
-in float vVCoord;
-in float vUCoord;
-in float vWhorl;
-in float vToneBias;
-in float vFlag;
-in float vSeed;
-in float vBloomLocal;
-in float vCamDist;
-in float vGraze;
-
-uniform sampler2D uSdfAtlas;
-uniform vec3 uCamPos;
-uniform float uTime;
-uniform float uBloom;
-uniform float uIsReflection;
-uniform float uFocusDist;
-uniform vec3 uThemeWeights; // x: Nocturne, y: Blueprint, z: Porcelain
-
-out vec4 outColor;
-
-vec3 shadeNocturne(vec3 basePos, vec3 N, vec3 V, vec3 L, vec3 Lrim) {
-  float ndl = max(dot(N, L), 0.0);
-  float wrap = clamp((dot(N, L) + 0.42) / 1.42, 0.0, 1.0);
-  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
-  // Transmitted backlit subsurface scattering when light passes through thin lotus petals/leaves!
-  float sss = pow(clamp(dot(V, -L) * 0.55 + 0.45, 0.0, 1.0), 2.4) * (0.4 + 0.6 * (1.0 - vGraze * 0.45));
-  vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), 36.0);
-  float rimLight = max(dot(N, Lrim), 0.0) * fresnel;
-
-  vec3 col = vec3(0.0);
-
-  if (vPart < 0.5) {
-    // PETAL & CALYX SEPAL
-    if (vFlag > 6.5 && vFlag < 7.5) {
-      // Calyx sepal: muted bronze-sage transitioning to dusky plum tip
-      vec3 baseC = vec3(0.11, 0.24, 0.19);
-      vec3 tipC = vec3(0.46, 0.20, 0.29);
-      vec3 albedo = mix(baseC, tipC, smoothstep(0.15, 0.92, vVCoord));
-      col = albedo * (0.34 + 0.72 * wrap) + vec3(0.55, 0.78, 0.68) * rimLight * 0.45;
-      col += albedo * sss * 0.35;
-    } else {
-      // Sacred Lotus Petal: deep rosewood heart -> blush-rose belly -> translucent pearl ivory crest!
-      vec3 innerBase = vec3(0.26, 0.024, 0.088);
-      vec3 midBlush = mix(vec3(0.68, 0.16, 0.32), vec3(0.86, 0.48, 0.60), vWhorl * 0.55);
-      vec3 pearlTip = vec3(1.00, 0.84, 0.89);
-      vec3 heartGlow = vec3(1.02, 0.66, 0.22); // warm golden bounce from stamens near base!
-
-      vec3 albedo = mix(innerBase, midBlush, smoothstep(0.0, 0.55, vVCoord));
-      albedo = mix(albedo, pearlTip, smoothstep(0.55, 1.0, vVCoord));
-      // Inner whorls pick up warm golden pollen radiance near their bases
-      albedo = mix(albedo, heartGlow, vWhorl * (1.0 - smoothstep(0.0, 0.46, vVCoord)) * 0.55 * vBloomLocal);
-
-      float isMargin = step(1.5, vFlag) * step(vFlag, 2.5);
-      float isKeel = step(2.5, vFlag) * step(vFlag, 3.5);
-      float isVein = step(0.5, vFlag) * step(vFlag, 1.5);
-
-      albedo *= (1.0 + vToneBias * 0.35);
-      col = albedo * (0.30 + 0.76 * wrap);
-      // Warm translucent rose subsurface scattering
-      col += vec3(0.96, 0.36, 0.55) * sss * (0.28 + 0.32 * vVCoord);
-      // Subtle specular & pearl rim luminescence
-      col += vec3(1.0, 0.94, 0.96) * spec * 0.42;
-      col += mix(vec3(0.82, 0.92, 0.96), vec3(1.0, 0.86, 0.92), vVCoord) * fresnel * (0.36 + 0.25 * isMargin);
-      // Brighter razor-crisp margin, keel & rib highlights (delicate sheen, never blown out!)
-      col *= (1.0 + isMargin * 0.16 + isKeel * 0.10 + isVein * 0.08);
-    }
-  } else if (vPart < 1.5) {
-    // STAMEN FILAMENTS & ANTHERS
-    float isAnther = step(3.5, vFlag);
-    vec3 filBase = vec3(0.62, 0.34, 0.09);
-    vec3 filMid = vec3(0.92, 0.66, 0.24);
-    vec3 antherGlow = vec3(1.12, 0.90, 0.44); // rich warm saffron gold bloom trigger!
-    vec3 albedo = mix(filBase, filMid, vVCoord);
-    col = mix(albedo * (0.48 + 0.52 * wrap), antherGlow * (0.85 + 0.22 * sin(uTime * 1.4 + vSeed * 12.0)), isAnther);
-    col *= (0.72 + 0.36 * vBloomLocal);
-  } else if (vPart < 2.5) {
-    // SEED POD / RECEPTACLE
-    float isSeed = step(4.5, vFlag) * step(vFlag, 5.5);
-    float isRim = step(1.5, vFlag) * step(vFlag, 2.5);
-    vec3 podSide = mix(vec3(0.16, 0.32, 0.24), vec3(0.45, 0.62, 0.42), vVCoord);
-    vec3 podTop = mix(vec3(0.42, 0.52, 0.28), vec3(0.78, 0.66, 0.32), clamp(vToneBias + 0.4, 0.0, 1.0));
-    vec3 albedo = mix(podSide, podTop, step(0.95, vVCoord));
-    col = albedo * (0.34 + 0.72 * wrap) + vec3(0.95, 0.84, 0.45) * rimLight * 0.35;
-    if (isSeed > 0.5) {
-      col = vec3(1.18, 0.96, 0.48); // luminous Fibonacci seed pearls!
-    } else if (isRim > 0.5) {
-      col *= 1.24;
-    }
-  } else if (vPart < 3.5) {
-    // STEM, PETIOLES & ROOTS
-    float isNode = step(5.5, vFlag);
-    float aboveWater = smoothstep(-0.35, 0.25, basePos.y);
-    vec3 rootC = vec3(0.012, 0.042, 0.046);
-    vec3 stemC = mix(vec3(0.028, 0.095, 0.068), vec3(0.085, 0.255, 0.175), clamp(basePos.y * 0.45, 0.0, 1.0));
-    vec3 albedo = mix(rootC, stemC, aboveWater);
-    col = albedo * (0.32 + 0.76 * wrap) + vec3(0.48, 0.76, 0.68) * rimLight * 0.58 * aboveWater;
-    col *= (1.0 + isNode * 0.38);
-  } else if (vPart < 4.5) {
-    // FLOATING & AERIAL LOTUS PADS (dramatic backlit emerald veins from underneath!)
-    float isVein = step(0.5, vFlag) * step(vFlag, 1.5);
-    float isRim = step(1.5, vFlag) * step(vFlag, 2.5);
-    vec3 innerSage = vec3(0.022, 0.072, 0.056);
-    vec3 outerJade = vec3(0.065, 0.225, 0.165);
-    vec3 rimMint = vec3(0.36, 0.68, 0.55);
-    vec3 veinLight = vec3(0.22, 0.54, 0.42);
-    vec3 albedo = mix(innerSage, outerJade, smoothstep(0.0, 0.85, vVCoord));
-    albedo = mix(albedo, veinLight, isVein * 0.62);
-    albedo = mix(albedo, rimMint, isRim * 0.68);
-    // Underside backlit translucency makes the opening low-angle shot GLOW like stained glass!
-    float underGlow = smoothstep(0.3, -0.4, vNormal.y) * 0.0 + (1.0 - smoothstep(0.0, 2.2, vCamDist * 0.3));
-    col = albedo * (0.30 + 0.72 * wrap + underGlow * 0.08);
-    col += vec3(0.32, 0.68, 0.56) * sss * (0.35 + 0.35 * isVein);
-    col += vec3(0.75, 0.92, 0.86) * spec * 0.26;
-    col += vec3(0.64, 0.88, 0.80) * fresnel * (0.28 + 0.30 * isRim);
-    // Faint warm bounce under aerial pads from blooming lotus above!
-    float petalBounce = exp(-length(basePos.xz) * 0.52) * vBloomLocal * 0.22;
-    col += vec3(0.88, 0.52, 0.62) * petalBounce * smoothstep(0.4, 1.5, basePos.y);
-  } else {
-    // CONCENTRIC WATER RIPPLES (linear light)
-    float rad = length(basePos.xz);
-    float ringWave = 0.5 + 0.5 * sin(rad * 2.8 - uTime * 1.65);
-    vec3 deepWater = vec3(0.008, 0.028, 0.044);
-    vec3 crestWater = vec3(0.042, 0.115, 0.145);
-    vec3 bloomReflect = mix(vec3(0.42, 0.09, 0.19), vec3(0.66, 0.42, 0.14), exp(-rad * 0.55));
-    float reflAmt = exp(-rad * 0.25) * (0.24 + 0.58 * uBloom) * (0.50 + 0.50 * ringWave);
-    col = mix(deepWater, crestWater, ringWave * 0.68);
-    col = mix(col, bloomReflect, reflAmt * 0.66);
-    col += vec3(0.14, 0.34, 0.42) * fresnel * 0.42;
-  }
-
-  return col;
-}
-
-vec3 shadeBlueprint(vec3 basePos, vec3 N, vec3 V, vec3 L) {
-  float wrap = clamp((dot(N, L) + 0.5) / 1.5, 0.0, 1.0);
-  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.2);
-  float isEdge = step(1.5, vFlag) * step(vFlag, 2.5);
-  float isVein = step(0.5, vFlag) * step(vFlag, 1.5);
-  float isAnther = step(3.5, vFlag) * step(vFlag, 4.5);
-  float isSeed = step(4.5, vFlag) * step(vFlag, 5.5);
-
-  vec3 col;
-  if (vPart < 0.5) {
-    col = mix(vec3(0.05, 0.20, 0.40), vec3(0.32, 0.60, 0.78), vVCoord * 0.78 + vWhorl * 0.22);
-    col *= (0.34 + 0.58 * wrap + isEdge * 0.24 + isVein * 0.12);
-    col += vec3(0.20, 0.48, 0.68) * fresnel * 0.26;
-  } else if (vPart < 1.5) {
-    col = mix(vec3(0.58, 0.36, 0.08), vec3(0.95, 0.68, 0.28), max(vVCoord, isAnther));
-  } else if (vPart < 2.5) {
-    col = isSeed > 0.5 ? vec3(0.95, 0.66, 0.24) : vec3(0.22, 0.46, 0.64) * (0.40 + 0.55 * wrap);
-  } else if (vPart < 4.5) {
-    col = mix(vec3(0.05, 0.16, 0.26), vec3(0.18, 0.42, 0.58), vVCoord * 0.55 + isVein * 0.30 + isEdge * 0.32);
-    col *= (0.36 + 0.56 * wrap);
-  } else {
-    float rad = length(basePos.xz);
-    float ring = 0.5 + 0.5 * sin(rad * 2.8 - uTime * 1.65);
-    col = mix(vec3(0.03, 0.10, 0.18), vec3(0.14, 0.34, 0.48), ring * 0.5 + exp(-rad * 0.3) * 0.28);
-  }
-  return col;
-}
-
-vec3 shadePorcelain(vec3 basePos, vec3 N, vec3 V, vec3 L) {
-  float wrap = clamp((dot(N, L) + 0.55) / 1.55, 0.0, 1.0);
-  float isEdge = step(1.5, vFlag) * step(vFlag, 2.5);
-  float isVein = step(0.5, vFlag) * step(vFlag, 1.5);
-  float isAnther = step(3.5, vFlag) * step(vFlag, 4.5);
-  float isSeed = step(4.5, vFlag) * step(vFlag, 5.5);
-
-  // Inverted museum copperplate botanical print on warm alabaster paper!
-  vec3 col;
-  if (vPart < 0.5) {
-    if (vFlag > 6.5 && vFlag < 7.5) {
-      col = mix(vec3(0.18, 0.28, 0.22), vec3(0.42, 0.16, 0.24), vVCoord);
-    } else {
-      vec3 deepCarmine = vec3(0.42, 0.08, 0.20);
-      vec3 roseInk = vec3(0.68, 0.20, 0.36);
-      vec3 softBlush = vec3(0.76, 0.42, 0.54);
-      col = mix(deepCarmine, roseInk, vVCoord * 0.65 + (1.0 - wrap) * 0.25);
-      col = mix(col, softBlush, vVCoord * 0.35 * wrap);
-      col *= (0.72 + 0.28 * (1.0 - isEdge * 0.4 - isVein * 0.2));
-    }
-  } else if (vPart < 1.5) {
-    col = mix(vec3(0.56, 0.30, 0.04), vec3(0.76, 0.46, 0.08), max(vVCoord, isAnther));
-  } else if (vPart < 2.5) {
-    col = isSeed > 0.5 ? vec3(0.72, 0.42, 0.04) : mix(vec3(0.16, 0.30, 0.24), vec3(0.32, 0.40, 0.20), vVCoord);
-  } else if (vPart < 4.5) {
-    col = mix(vec3(0.08, 0.24, 0.19), vec3(0.20, 0.42, 0.34), vVCoord * 0.5 + (1.0 - wrap) * 0.2);
-    col *= (1.0 - isEdge * 0.25 - isVein * 0.18);
-  } else {
-    float rad = length(basePos.xz);
-    float ring = 0.5 + 0.5 * sin(rad * 2.8 - uTime * 1.65);
-    col = mix(vec3(0.52, 0.58, 0.58), vec3(0.22, 0.32, 0.36), ring * 0.45 + exp(-rad * 0.28) * 0.35);
-  }
-  return col;
-}
-
-void main() {
-  // Clamp local UV strictly inside single digit cell (prevents linear filter atlas bleeding!)
-  vec2 localUv = clamp(vCorner + 0.5, 0.04, 0.96);
-  float atlasU = (floor(vDigit + 0.5) + localUv.x) * 0.1;
-  float sd = texture(uSdfAtlas, vec2(atlasU, localUv.y)).r;
-
-  // Screen-space derivative anti-aliasing + crisp stroke preservation at distance
-  float coc = clamp(abs(vCamDist - uFocusDist) / 11.0, 0.0, 1.0);
-  float fw = clamp(fwidth(sd) * 0.78, 0.015, 0.16) + coc * 0.028;
-  float threshold = 0.39 - coc * 0.03;
-  float alpha = smoothstep(threshold - fw, threshold + fw, sd);
-
-  if (alpha < 0.28) discard;
-
-  vec3 N = normalize(vNormal);
-  vec3 V = normalize(uCamPos - vWorldPos);
-  // Dual-key cinematic museum lighting: warm moonlit upper-right key + cool teal under-fill rim
-  vec3 Lkey = normalize(vec3(0.45, 0.78, 0.42));
-  vec3 Lrim = normalize(vec3(-0.62, 0.18, -0.76));
-
-  vec3 col = shadeNocturne(vWorldPos, N, V, Lkey, Lrim) * uThemeWeights.x
-           + shadeBlueprint(vWorldPos, N, V, Lkey) * uThemeWeights.y
-           + shadePorcelain(vWorldPos, N, V, Lkey) * uThemeWeights.z;
-
-  // Subtle planar mirror reflection attenuation, tint & horizon fade
-  if (uIsReflection > 0.5) {
-    float depthFade = exp(-abs(vWorldPos.y) * 0.36);
-    float radFade = exp(-length(vWorldPos.xz) * 0.08);
-    float reflStrength = depthFade * radFade * (uThemeWeights.z > 0.5 ? 0.34 : 0.62);
-    vec3 pondTint = vec3(0.0020, 0.0060, 0.0110) * uThemeWeights.x
-                  + vec3(0.0018, 0.0075, 0.0185) * uThemeWeights.y
-                  + vec3(0.82, 0.80, 0.76) * uThemeWeights.z;
-    col = mix(pondTint, col, reflStrength);
-  }
-
-  // Atmospheric depth fog smoothly recedes far water digits & background pads
-  vec3 fogColor = vec3(0.0025, 0.0070, 0.0125) * uThemeWeights.x
-                + vec3(0.0022, 0.0095, 0.0215) * uThemeWeights.y
-                + vec3(0.865, 0.842, 0.798) * uThemeWeights.z;
-  float fogStart = vPart > 4.5 ? 3.8 : 7.5;
-  float fogEnd = vPart > 4.5 ? 14.5 : 22.0;
-  float fogAmt = smoothstep(fogStart, fogEnd, vCamDist);
-  if (vPart > 4.5) {
-    float edgeFade = smoothstep(13.5, 6.0, length(vWorldPos.xz));
-    fogAmt = max(fogAmt, 1.0 - edgeFade);
-  }
-  col = mix(col, fogColor, clamp(fogAmt * 0.92, 0.0, 0.95));
-
-  outColor = vec4(col, alpha);
-}
-`;
-
-export const AMBIENT_VERT = `#version 300 es
-precision highp float;
-
-layout(location = 0) in vec2 aCorner;
-layout(location = 1) in vec3 aPos;
-layout(location = 2) in vec3 aNormal;
-layout(location = 3) in vec3 aTangent;
-layout(location = 4) in vec4 aMeta;
-layout(location = 5) in vec4 aPivot;
-layout(location = 6) in vec4 aAnim;
-layout(location = 7) in vec4 aExtra;
-layout(location = 8) in vec4 aMisc;
+${GLSL_COMMON}
 
 uniform mat4 uViewProj;
 uniform vec3 uCamPos;
 uniform float uTime;
 uniform float uMotion;
 uniform float uBloom;
+uniform float uPxFactor;     // height / (2 * tan(fov/2))
+uniform float uIsReflection; // 0 = hero, 1 = mirrored pond reflection subset
+uniform float uFocusDist;
 
-out vec2 vCorner;
 out float vDigit;
-out float vFlag;
+out float vShade;
+out float vPointPx;
 out float vAlpha;
-out float vPhase;
+out float vCamDist;
+out float vEmission;
 
-vec3 swayOffset(float y, float t, float motion) {
-  float h = clamp((y + 0.2) / 2.25, 0.0, 1.25);
-  float s = h * h;
-  return vec3(sin(t * 0.58) * 0.055 * s, 0.0, cos(t * 0.43) * 0.038 * s) * motion;
+vec3 petalSurf(float u, float v, float maxLen, float maxW, float belly, float incurve, float cup, float keel, float phase, float asym) {
+  float baseNeck = pow(clamp(v, 0.0001, 1.0), 0.48);
+  float tipTaper = pow(clamp(1.0 - v, 0.0001, 1.0), 0.52);
+  float wProf = sin(PI * pow(clamp(v, 0.0001, 1.0), 0.78));
+  float halfW = maxW * (0.14 * (1.0 - v) + 0.96 * wProf) * (0.26 + 0.74 * sqrt(baseNeck)) * pow(tipTaper, 0.40);
+  float x = u * halfW + asym * sin(v * PI) * 0.07;
+  float y = v * maxLen;
+  float z = sin(pow(clamp(v, 0.0001, 1.0), 0.78) * PI) * belly
+          - pow(clamp(v, 0.0001, 1.0), 3.0) * incurve
+          - cup * (u * u) * pow(max(0.0, sin(PI * v)), 0.62)
+          + keel * exp(-u * u * 16.0) * sin(PI * v)
+          + 0.025 * pow(abs(u), 2.1) * sin(v * PI * 5.0 + phase) * sin(PI * v);
+  return vec3(x, y, z);
 }
 
 void main() {
-  float size = aMeta.y;
-  float vCoord = aMeta.z;
-  float az = aPivot.w;
-  float seed = aAnim.x;
-  float openAngle = aAnim.y;
-  float closedAngle = aAnim.z;
-  float phase = aAnim.w;
-  float whorlNorm = aExtra.x;
-  float digit = aExtra.y;
-  float flag = aExtra.w;
-  float curlAmount = aMisc.x;
-  float twistAngle = aMisc.y;
-  float speed = aMisc.z;
+  int perPetal = uIsReflection > 0.5 ? 3000 : 17500;
+  int petalId = gl_VertexID / perPetal;
+  int rawLocal = gl_VertexID - petalId * perPetal;
+  // In reflection mode, stride evenly across full petal domain
+  int localId = uIsReflection > 0.5 ? min(rawLocal * 6, 17499) : rawLocal;
 
-  vec3 worldPos = aPos;
-  float alpha = 0.5;
+  // Map petalId (0..63) into 6 lush concentric botanical whorls!
+  int whorl = 0;
+  int idxInWhorl = petalId;
+  int wCount = 8;
+  float rPivot = 0.34, yOff = -0.09, azOff = 0.25;
+  float maxLen = 1.38, maxW = 0.44, belly = 0.36, incurve = 0.18, cup = 0.18, keel = 0.065;
+  float closedAng = 0.38, openAng = 2.12, curlAmt = 0.30, whorlNorm = 0.0;
+  float isSepal = 1.0;
 
-  if (flag > 9.5 && flag < 10.5) {
-    // DEW on petal tips — follows exact same GPU hinge bloom rig!
-    float delay = whorlNorm * 0.44 + (sin(az * 2.0 + phase) * 0.035 + 0.035);
-    float raw = clamp((uBloom - delay * 0.62) / max(0.2, 1.0 - delay * 0.62), 0.0, 1.0);
-    float localBloom = mix(raw * raw * (3.0 - 2.0 * raw), 1.0 - pow(1.0 - raw, 3.0), 0.42);
-    float breath = (sin(uTime * 0.92 + phase + az * 1.5) * 0.024) * uMotion * (0.35 + 0.65 * localBloom);
-    float theta = mix(closedAngle, openAngle, localBloom) + breath + curlAmount * localBloom * pow(vCoord, 2.35);
-    vec3 lp = aPos;
-    lp.z += curlAmount * 0.20 * localBloom * pow(vCoord, 2.6);
-    float ct = cos(theta), st = sin(theta);
-    vec3 rp = vec3(lp.x, lp.y * ct - lp.z * st, lp.y * st + lp.z * ct);
-    float cw = cos(twistAngle), sw = sin(twistAngle);
-    rp = vec3(rp.x * cw - rp.z * sw, rp.y, rp.x * sw + rp.z * cw);
-    float ca = cos(az), sa = sin(az);
-    worldPos = aPivot.xyz + vec3(-sa, 0.0, ca) * rp.x + vec3(0.0, rp.y, 0.0) + vec3(ca, 0.0, sa) * rp.z;
-    worldPos += swayOffset(worldPos.y, uTime, uMotion);
-    alpha = (0.38 + 0.55 * pow(max(0.0, sin(uTime * 1.8 + phase * 3.0)), 3.0)) * (0.3 + 0.7 * localBloom);
-  } else if (flag > 8.5 && flag < 9.5) {
-    // GOLDEN POLLEN rising softly from the blooming heart
-    float rise = fract(aMeta.z + uTime * 0.045 * speed * uMotion);
-    float rDrift = sin(uTime * 0.5 + phase) * 0.16 * uMotion;
-    worldPos.x += cos(az) * (rise * 0.75 + rDrift);
-    worldPos.z += sin(az) * (rise * 0.75 + rDrift);
-    worldPos.y = aPivot.y + 0.25 + rise * 3.6;
-    alpha = sin(rise * 3.14159) * (0.10 + 0.34 * uBloom) * (0.65 + 0.35 * sin(uTime * 2.2 + phase));
-    size *= (0.75 + 0.45 * sin(rise * 3.14159));
-  } else if (flag > 7.5 && flag < 8.5) {
-    // SUBMERGED CAUSTICS drifting deep below waterline
-    worldPos.x += sin(uTime * 0.35 + phase) * 0.18 * uMotion;
-    worldPos.z += cos(uTime * 0.28 + phase) * 0.18 * uMotion;
-    alpha = 0.12 + 0.14 * sin(uTime * 1.2 + phase);
+  if (petalId < 8) {
+    // Series 0: 8 Calyx sepals cradling beneath
+    whorl = 0; idxInWhorl = petalId; wCount = 8;
+  } else if (petalId < 20) {
+    // Series 1: 12 Outer majestic petals
+    whorl = 1; idxInWhorl = petalId - 8; wCount = 12;
+    rPivot = 0.37; yOff = -0.02; azOff = 0.0;
+    maxLen = 3.18; maxW = 0.92; belly = 0.68; incurve = 0.50; cup = 0.36; keel = 0.072;
+    closedAng = 0.33; openAng = 1.46; curlAmt = 0.44; whorlNorm = 0.20; isSepal = 0.0;
+  } else if (petalId < 32) {
+    // Series 2: 12 Lower-mid sweeping bowl
+    whorl = 2; idxInWhorl = petalId - 20; wCount = 12;
+    rPivot = 0.34; yOff = 0.03; azOff = PI / 12.0;
+    maxLen = 2.98; maxW = 0.86; belly = 0.64; incurve = 0.58; cup = 0.40; keel = 0.064;
+    closedAng = 0.27; openAng = 1.18; curlAmt = 0.34; whorlNorm = 0.40; isSepal = 0.0;
+  } else if (petalId < 44) {
+    // Series 3: 12 Upper-mid arched crown
+    whorl = 3; idxInWhorl = petalId - 32; wCount = 12;
+    rPivot = 0.31; yOff = 0.08; azOff = 0.14;
+    maxLen = 2.66; maxW = 0.74; belly = 0.56; incurve = 0.60; cup = 0.36; keel = 0.055;
+    closedAng = 0.21; openAng = 0.88; curlAmt = 0.24; whorlNorm = 0.62; isSepal = 0.0;
+  } else if (petalId < 54) {
+    // Series 4: 10 Inner sanctuary chalice
+    whorl = 4; idxInWhorl = petalId - 44; wCount = 10;
+    rPivot = 0.28; yOff = 0.12; azOff = 0.32;
+    maxLen = 2.22; maxW = 0.58; belly = 0.46; incurve = 0.56; cup = 0.30; keel = 0.044;
+    closedAng = 0.15; openAng = 0.59; curlAmt = 0.14; whorlNorm = 0.82; isSepal = 0.0;
   } else {
-    // Whisper-subtle atmospheric mist dust & leaf rim dew
-    worldPos.y += sin(uTime * 0.28 + phase) * 0.12 * uMotion;
-    worldPos.x += cos(uTime * 0.18 + phase) * 0.10 * uMotion;
-    alpha = (0.045 + 0.085 * (0.5 + 0.5 * sin(uTime * 0.9 + phase))) * clamp(speed + 0.1, 0.2, 0.85);
+    // Series 5: 10 Heart crown hugging stamens
+    whorl = 5; idxInWhorl = petalId - 54; wCount = 10;
+    rPivot = 0.24; yOff = 0.16; azOff = 0.58;
+    maxLen = 1.72; maxW = 0.44; belly = 0.34; incurve = 0.46; cup = 0.22; keel = 0.032;
+    closedAng = 0.09; openAng = 0.34; curlAmt = 0.06; whorlNorm = 1.0; isSepal = 0.0;
   }
 
-  vec3 toCam = normalize(uCamPos - worldPos);
-  vec3 rawCR = cross(vec3(0.0, 1.0, 0.0), toCam);
-  vec3 camRight = length(rawCR) > 0.01 ? normalize(rawCR) : vec3(1.0, 0.0, 0.0);
-  vec3 camUp = normalize(cross(toCam, camRight));
+  float pSeed = float(petalId) * 0.6180339887 + 1.37;
+  vec2 pr = hash21(pSeed * 13.7);
+  vec2 pr2 = hash21(pSeed * 29.3);
 
+  float azimuth = azOff + (float(idxInWhorl) / float(wCount)) * TAU + (pr.x - 0.5) * 0.07;
+  float lenScale = 0.93 + pr.y * 0.14;
+  maxLen *= lenScale;
+  maxW *= (0.94 + pr2.x * 0.12);
+  openAng += (pr2.y - 0.5) * 0.12;
+  closedAng += (pr.x - 0.5) * 0.04;
+  float phase = pr.y * TAU;
+  float asym = (pr2.x - 0.5) * 1.1;
+  float twist = (pr2.y - 0.5) * 0.06;
+
+  // Low-discrepancy R2 quasi-random distribution: zero grid striping, pure velvety silk!
+  float fid = float(localId);
+  float u, v;
+  float featureBoost = 0.0;
+  float isEdge = 0.0;
+
+  if (localId < 15400) {
+    // 88%: velvet lamina body (uniform area-aware sampling!)
+    float a = fract(fid * 0.7548776662466927 + pr.x);
+    float b = fract(fid * 0.5698402909980532 + pr.y);
+    u = a * 2.0 - 1.0;
+    // Slight weighting toward center-mid & crisp top tip
+    v = clamp(mix(b, sin(b * PI * 0.5), 0.18), 0.008, 0.996);
+  } else if (localId < 16600) {
+    // 7%: razor-sharp outer contour rim
+    float side = (localId & 1) == 0 ? -1.0 : 1.0;
+    float tEdge = float(localId - 15400) / 1200.0;
+    u = side * (0.985 + 0.015 * hash11(fid * 0.13 + pSeed));
+    v = clamp(tEdge, 0.01, 0.998);
+    isEdge = 1.0;
+    featureBoost = 0.14;
+  } else {
+    // 5%: luminous keel & 8 radiating longitudinal silk veins
+    int rib = (localId - 16600) % 9;
+    float tRib = float((localId - 16600) / 9) / 100.0;
+    u = (float(rib) / 4.0 - 1.0) * 0.88;
+    v = clamp(tRib + (hash11(fid * 0.27) - 0.5) * 0.01, 0.01, 0.995);
+    featureBoost = rib == 4 ? 0.10 : 0.06;
+  }
+
+  float dSeed = hash11(fid * 0.0173 + pSeed * 7.11);
+  // Subtle micro-depth fluff along petal cross-section creates heavenly volumetric shimmer when zoomed in!
+  vec3 lp = petalSurf(u, v, maxLen, maxW, belly, incurve, cup, keel, phase, asym);
+  vec3 pu = petalSurf(clamp(u + 0.012, -1.0, 1.0), v, maxLen, maxW, belly, incurve, cup, keel, phase, asym)
+          - petalSurf(clamp(u - 0.012, -1.0, 1.0), v, maxLen, maxW, belly, incurve, cup, keel, phase, asym);
+  vec3 pv = petalSurf(u, clamp(v + 0.012, 0.0, 1.0), maxLen, maxW, belly, incurve, cup, keel, phase, asym)
+          - petalSurf(u, clamp(v - 0.012, 0.0, 1.0), maxLen, maxW, belly, incurve, cup, keel, phase, asym);
+  vec3 ln = normalize(cross(pu, pv));
+  lp += ln * (dSeed - 0.5) * 0.008;
+
+  // Staggered golden-angle GPU bloom wave!
+  float delay = whorlNorm * 0.48 + (sin(azimuth * 2.0 + phase) * 0.03 + 0.03);
+  float raw = clamp((uBloom - delay * 0.62) / max(0.2, 1.0 - delay * 0.62), 0.0, 1.0);
+  float localBloom = mix(raw * raw * (3.0 - 2.0 * raw), 1.0 - pow(1.0 - raw, 3.0), 0.45);
+  float breath = (sin(uTime * 0.72 + phase + azimuth * 1.4) * 0.022 + sin(uTime * 1.35 + v * 2.2 + phase) * 0.010) * uMotion * (0.35 + 0.65 * localBloom);
+  float reflex = curlAmt * localBloom * pow(max(v, 0.0), 2.3);
+  float theta = mix(closedAng, openAng, localBloom) + breath + reflex;
+  lp.z += curlAmt * 0.24 * localBloom * pow(max(v, 0.0), 2.6);
+
+  float ct = cos(theta), st = sin(theta);
+  vec3 rp = vec3(lp.x, lp.y * ct - lp.z * st, lp.y * st + lp.z * ct);
+  vec3 rn = vec3(ln.x, ln.y * ct - ln.z * st, ln.y * st + ln.z * ct);
+
+  float cw = cos(twist), sw = sin(twist);
+  rp = vec3(rp.x * cw - rp.z * sw, rp.y, rp.x * sw + rp.z * cw);
+  rn = vec3(rn.x * cw - rn.z * sw, rn.y, rn.x * sw + rn.z * cw);
+
+  float ca = cos(azimuth), sa = sin(azimuth);
+  vec3 R = vec3(ca, 0.0, sa);
+  vec3 T = vec3(-sa, 0.0, ca);
+
+  vec3 flowerOrigin = mainStemSpine(1.0);
+  vec3 pivot = flowerOrigin + R * rPivot + vec3(0.0, yOff, 0.0);
+  vec3 worldPos = pivot + T * rp.x + vec3(0.0, rp.y, 0.0) + R * rp.z + stemSway(pivot.y + rp.y, uTime, uMotion);
+  vec3 worldN = normalize(T * rn.x + vec3(0.0, rn.y, 0.0) + R * rn.z);
+
+  if (uIsReflection > 0.5) {
+    float dr = length(worldPos.xz);
+    float rip = sin(dr * 3.8 - uTime * 1.55 * uMotion) * 0.048 + cos(worldPos.z * 5.2 + uTime * 1.2 * uMotion) * 0.024;
+    worldPos.x += rip * 0.85;
+    worldPos.z += rip * 0.65;
+    worldPos.y = -worldPos.y * 0.94 - 0.02;
+    worldN.y = -worldN.y;
+  }
+
+  vec3 V = normalize(uCamPos - worldPos);
+  vec3 N = dot(worldN, V) < 0.0 ? -worldN : worldN;
   float camDist = length(uCamPos - worldPos);
-  alpha *= smoothstep(0.6, 1.9, camDist) * smoothstep(22.0, 8.0, camDist);
 
-  vCorner = aCorner;
-  vDigit = mod(floor(digit + uTime * 0.2 * uMotion * step(0.8, seed)), 10.0);
-  vFlag = flag;
-  vAlpha = alpha;
-  vPhase = phase;
+  // Cinematic heaven lighting: soft zenith key + backlit rose subsurface translucency + deep base occlusion
+  vec3 Lkey = normalize(vec3(0.32, 0.86, 0.38));
+  float wrap = clamp((dot(N, Lkey) + 0.45) / 1.45, 0.0, 1.0);
+  float sss = pow(clamp(dot(V, -Lkey) * 0.5 + 0.5, 0.0, 1.0), 2.2) * (0.35 + 0.65 * v);
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.5);
+  float aoBase = smoothstep(0.0, 0.42, v);
 
-  gl_Position = uViewProj * vec4(worldPos + (camRight * aCorner.x + camUp * aCorner.y) * size, 1.0);
+  // SINGLE MONOCHROMATIC SACRED LOTUS RAMP — deep wine shadows to pearl heaven crests!
+  float shadeT = mix(
+    0.18 + v * 0.66 + whorlNorm * 0.16,  // petals: rich mulberry base -> luminous pearl-blush tip!
+    0.08 + v * 0.34,                     // sepals: deeper velvety rosewood-mulberry framing the flower
+    isSepal
+  );
+  // Subtle rich variation across individual digits when zoomed in!
+  shadeT = shadeT * (0.58 + 0.44 * wrap)
+         + sss * 0.17
+         + fresnel * 0.18
+         + featureBoost
+         + (dSeed - 0.5) * 0.14;
+  shadeT *= (0.48 + 0.52 * aoBase);
+
+  // Inner heart catches radiant pearl glow as the bloom opens
+  float heartBounce = whorlNorm * (1.0 - smoothstep(0.0, 0.48, v)) * 0.28 * localBloom;
+  shadeT = clamp(shadeT + heartBounce, 0.02, 1.0);
+
+  if (uIsReflection > 0.5) {
+    float depthFade = exp(-abs(worldPos.y) * 0.30);
+    float radFade = exp(-length(worldPos.xz) * 0.07);
+    shadeT *= (0.28 + 0.46 * depthFade * radFade);
+  }
+
+  // World digit size tuned so WIDE = smooth velvet silk dots (2–3px),
+  // ZOOM = tightens subtly so individual shaded digits 0–9 separate crisply with airy beauty!
+  float rawDist = length(uCamPos - worldPos);
+  float closeTighten = mix(0.56, 1.0, smoothstep(0.6, 3.2, rawDist));
+  float worldSize = (0.024 + isEdge * 0.004 + (dSeed - 0.5) * 0.006) * closeTighten;
+  if (uIsReflection > 0.5) worldSize *= 1.45;
+  float rawPx = worldSize * uPxFactor / max(0.25, camDist);
+  float coc = clamp(abs(camDist - uFocusDist) / 14.0, 0.0, 1.0);
+  float ptPx = clamp(rawPx * (1.0 + coc * 0.10), 1.4, 34.0);
+
+  vDigit = pickDigit(dSeed, v, uTime, uMotion);
+  vShade = shadeT;
+  vPointPx = ptPx;
+  vAlpha = uIsReflection > 0.5 ? 0.58 : 0.96;
+  vCamDist = camDist;
+  vEmission = (isEdge * 0.16 + smoothstep(0.86, 1.0, shadeT) * 0.26) * (1.0 - uIsReflection * 0.85);
+
+  gl_PointSize = ptPx;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
 }
 `;
 
-export const AMBIENT_FRAG = `#version 300 es
+// -----------------------------------------------------------------------------
+// PASS 2: 180,000 stamen filaments, luminous pearl anthers & 27-carpel seed pod
+// -----------------------------------------------------------------------------
+export const CORE_VERT = `#version 300 es
 precision highp float;
+${GLSL_COMMON}
 
-in vec2 vCorner;
-in float vDigit;
-in float vFlag;
-in float vAlpha;
-in float vPhase;
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform float uMotion;
+uniform float uBloom;
+uniform float uPxFactor;
+uniform float uIsReflection;
+
+out float vDigit;
+out float vShade;
+out float vPointPx;
+out float vAlpha;
+out float vCamDist;
+out float vEmission;
+
+void main() {
+  int id = gl_VertexID;
+  vec3 flowerOrigin = mainStemSpine(1.0);
+  vec3 worldPos;
+  float shadeT = 0.85;
+  float worldSize = 0.020;
+  float emission = 0.22;
+  float dSeed = hash11(float(id) * 0.0317 + 4.1);
+  float v = 0.5;
+
+  if (id < 130000) {
+    // 360 delicate arched stamen filaments across 5 golden-angle rings!
+    int fId = min(id / 361, 359);
+    int sId = id - fId * 361;
+    v = float(sId) / 360.0;
+    int ring = fId / 72;
+    float rf = float(ring) / 4.0;
+    float az = float(fId) * GOLDEN_ANGLE + rf * 0.45;
+    float rBase = 0.30 + rf * 0.20;
+    float hMax = (0.95 + rf * 0.36) * (0.9 + 0.2 * hash11(float(fId) * 1.7));
+    float leanOut = 0.16 + rf * 0.26;
+    float openAng = 0.18 + rf * 0.44 + (hash11(float(fId) * 3.1) - 0.5) * 0.10;
+    float closedAng = 0.05 + rf * 0.03;
+    float raw = clamp((uBloom - (0.50 + rf * 0.22)) / 0.35, 0.0, 1.0);
+    float locB = raw * raw * (3.0 - 2.0 * raw);
+    float theta = mix(closedAng, openAng, locB) + sin(uTime * 1.1 + az * 2.0) * 0.02 * uMotion;
+
+    vec3 lp = vec3((dSeed - 0.5) * 0.009, v * hMax, pow(max(v, 0.0), 1.7) * leanOut);
+    float ct = cos(theta), st = sin(theta);
+    vec3 rp = vec3(lp.x, lp.y * ct - lp.z * st, lp.y * st + lp.z * ct);
+    vec3 R = vec3(cos(az), 0.0, sin(az));
+    vec3 T = vec3(-sin(az), 0.0, cos(az));
+    worldPos = flowerOrigin + R * rBase + vec3(0.0, 0.12 + rf * 0.05, 0.0) + T * rp.x + vec3(0.0, rp.y, 0.0) + R * rp.z;
+    worldPos += stemSway(worldPos.y, uTime, uMotion);
+    // Pure monochrome luminous pearl-blush fading from soft rose base to heavenly white-pink tips!
+    shadeT = 0.58 + v * 0.40 + (dSeed - 0.5) * 0.08;
+    emission = 0.18 + v * 0.34;
+    worldSize = 0.017;
+  } else if (id < 155000) {
+    // 25,000 blazing pearl-ivory anther crowns
+    int aid = id - 130000;
+    int fId = aid % 360;
+    int k = aid / 360;
+    int ring = fId / 72;
+    float rf = float(ring) / 4.0;
+    float az = float(fId) * GOLDEN_ANGLE + rf * 0.45;
+    float rBase = 0.30 + rf * 0.20;
+    float hMax = (0.95 + rf * 0.36) * (0.9 + 0.2 * hash11(float(fId) * 1.7));
+    float leanOut = 0.16 + rf * 0.26;
+    float openAng = 0.18 + rf * 0.44 + (hash11(float(fId) * 3.1) - 0.5) * 0.10;
+    float closedAng = 0.05 + rf * 0.03;
+    float raw = clamp((uBloom - (0.50 + rf * 0.22)) / 0.35, 0.0, 1.0);
+    float locB = raw * raw * (3.0 - 2.0 * raw);
+    float theta = mix(closedAng, openAng, locB) + sin(uTime * 1.1 + az * 2.0) * 0.02 * uMotion;
+
+    vec2 rOff = hash21(float(aid) * 0.71);
+    float aAng = rOff.x * TAU;
+    float aRad = sqrt(rOff.y) * 0.036;
+    vec3 lp = vec3(cos(aAng) * aRad, hMax + sin(aAng) * aRad * 1.4, leanOut + (dSeed - 0.5) * 0.032);
+    float ct = cos(theta), st = sin(theta);
+    vec3 rp = vec3(lp.x, lp.y * ct - lp.z * st, lp.y * st + lp.z * ct);
+    vec3 R = vec3(cos(az), 0.0, sin(az));
+    vec3 T = vec3(-sin(az), 0.0, cos(az));
+    worldPos = flowerOrigin + R * rBase + vec3(0.0, 0.12 + rf * 0.05, 0.0) + T * rp.x + vec3(0.0, rp.y, 0.0) + R * rp.z;
+    worldPos += stemSway(worldPos.y, uTime, uMotion);
+    shadeT = 0.90 + 0.10 * sin(float(k) * 0.5 + uTime);
+    emission = 0.34;
+    worldSize = 0.018;
+    v = 1.0;
+  } else {
+    // 25,000 flat-topped obconical seed pod digits with 27 recessed Fibonacci carpel chambers!
+    int pid = id - 155000;
+    float podH = 0.72;
+    float rBot = 0.22;
+    float rTop = 0.62;
+    if (pid < 11000) {
+      // Fluted obconical side wall
+      vec2 uv = hash21(float(pid) * 0.137 + 9.2);
+      v = uv.y;
+      float az = uv.x * TAU;
+      float flute = 1.0 + 0.045 * sin(az * 16.0);
+      float rad = mix(rBot, rTop, pow(max(v, 0.0), 0.85)) * flute;
+      worldPos = flowerOrigin + vec3(cos(az) * rad, 0.06 + v * podH, sin(az) * rad);
+      shadeT = 0.22 + v * 0.44 + (dSeed - 0.5) * 0.10;
+      emission = 0.04;
+    } else {
+      // Flat top with 27 recessed Fibonacci carpels (Vogel spiral!)
+      int tid = pid - 11000;
+      float frac = (float(tid) + 0.5) / 14000.0;
+      float rad = sqrt(frac) * rTop;
+      float az = float(tid) * GOLDEN_ANGLE;
+      float lx = cos(az) * rad;
+      float lz = sin(az) * rad;
+
+      float dy = 0.0;
+      float seedGlow = 0.0;
+      // 3 rings of carpel dimples: 1 + 8 + 18 = 27!
+      for (int c = 0; c < 27; c++) {
+        float cr = c == 0 ? 0.0 : (c < 9 ? 0.21 : 0.43);
+        float ca = c == 0 ? 0.0 : (c < 9 ? float(c - 1) / 8.0 * TAU + 0.2 : float(c - 9) / 18.0 * TAU + 0.08);
+        float d = length(vec2(lx - cos(ca) * cr, lz - sin(ca) * cr));
+        if (d < 0.068) {
+          float dp = 1.0 - d / 0.068;
+          dy = min(dy, -dp * dp * 0.11);
+          if (d < 0.032) {
+            seedGlow = 1.0;
+            dy = 0.024 * (1.0 - d / 0.032);
+          }
+        }
+      }
+      worldPos = flowerOrigin + vec3(lx, 0.06 + podH + dy, lz);
+      shadeT = seedGlow > 0.5 ? 0.94 : (0.14 + 0.30 * (rad / rTop) + dy * 2.8 + (dSeed - 0.5) * 0.10);
+      emission = seedGlow > 0.5 ? 0.32 : 0.02;
+      v = 1.0;
+    }
+    worldPos += stemSway(worldPos.y, uTime, uMotion);
+    worldSize = 0.019;
+  }
+
+  if (uIsReflection > 0.5) {
+    worldPos.y = -worldPos.y * 0.94 - 0.02;
+    shadeT *= 0.45;
+    emission *= 0.15;
+  }
+
+  float camDist = length(uCamPos - worldPos);
+  float coreTighten = mix(0.50, 1.0, smoothstep(0.6, 3.2, camDist));
+  float ptPx = clamp(worldSize * coreTighten * uPxFactor / max(0.25, camDist), 1.3, 32.0);
+  vDigit = pickDigit(dSeed, v, uTime, uMotion);
+  vShade = clamp(shadeT, 0.02, 1.0);
+  vPointPx = ptPx;
+  vAlpha = uIsReflection > 0.5 ? 0.42 : 0.96;
+  vCamDist = camDist;
+  vEmission = emission;
+
+  gl_PointSize = ptPx;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// PASS 3: 340,000 canopy lotus pad, dichotomous vein, stem & root digits
+// -----------------------------------------------------------------------------
+export const CANOPY_VERT = `#version 300 es
+precision highp float;
+${GLSL_COMMON}
+
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform float uMotion;
+uniform float uBloom;
+uniform float uPxFactor;
+uniform float uIsReflection;
+
+out float vDigit;
+out float vShade;
+out float vPointPx;
+out float vAlpha;
+out float vCamDist;
+out float vEmission;
+
+void getPadSpec(int idx, out vec3 center, out float radius, out float tiltX, out float tiltZ, out float cup, out float lobes, out float ruffle, out float phase, out float aerial) {
+  // 4 elevated aerial canopy pads framing the dramatic low-angle opening shot!
+  // + 10 expansive pond pads stretching wide across the mirror sanctuary!
+  if (idx == 0)      { center = vec3(-2.75, 1.52, 2.05);  radius = 1.92; tiltX = -0.24; tiltZ = 0.28;  cup = 0.38; lobes = 12.0; ruffle = 0.13; phase = 0.4; aerial = 1.0; }
+  else if (idx == 1) { center = vec3( 3.15, 1.98, -0.95); radius = 2.05; tiltX =  0.20; tiltZ = -0.30; cup = 0.42; lobes = 13.0; ruffle = 0.14; phase = 1.7; aerial = 1.0; }
+  else if (idx == 2) { center = vec3(-2.35, 1.12, -3.05); radius = 1.65; tiltX =  0.26; tiltZ = 0.16;  cup = 0.34; lobes = 10.0; ruffle = 0.11; phase = 2.8; aerial = 1.0; }
+  else if (idx == 3) { center = vec3( 2.45, 0.92, 2.85);  radius = 1.38; tiltX = -0.18; tiltZ = -0.22; cup = 0.28; lobes = 11.0; ruffle = 0.10; phase = 4.1; aerial = 1.0; }
+  else if (idx == 4) { center = vec3(-3.35, 0.18, 0.12);  radius = 2.35; tiltX = -0.04; tiltZ = 0.05;  cup = 0.19; lobes = 14.0; ruffle = 0.10; phase = 0.9; aerial = 0.0; }
+  else if (idx == 5) { center = vec3( 3.25, 0.16, 1.65);  radius = 2.25; tiltX = -0.04; tiltZ = -0.05; cup = 0.18; lobes = 13.0; ruffle = 0.09; phase = 3.1; aerial = 0.0; }
+  else if (idx == 6) { center = vec3( 1.15, 0.14, -4.15); radius = 2.65; tiltX =  0.04; tiltZ = -0.03; cup = 0.22; lobes = 15.0; ruffle = 0.11; phase = 4.5; aerial = 0.0; }
+  else if (idx == 7) { center = vec3(-5.25, 0.15, -2.45); radius = 2.15; tiltX =  0.02; tiltZ = 0.04;  cup = 0.16; lobes = 12.0; ruffle = 0.09; phase = 5.2; aerial = 0.0; }
+  else if (idx == 8) { center = vec3( 5.85, 0.14, -0.25); radius = 2.30; tiltX = -0.03; tiltZ = -0.04; cup = 0.18; lobes = 13.0; ruffle = 0.09; phase = 1.2; aerial = 0.0; }
+  else if (idx == 9) { center = vec3(-1.45, 0.12, 4.95);  radius = 1.75; tiltX = -0.03; tiltZ = 0.03;  cup = 0.14; lobes = 11.0; ruffle = 0.08; phase = 2.1; aerial = 0.0; }
+  else if (idx == 10){ center = vec3(-4.65, 0.13, 3.85);  radius = 2.40; tiltX = -0.03; tiltZ = 0.04;  cup = 0.18; lobes = 14.0; ruffle = 0.09; phase = 3.7; aerial = 0.0; }
+  else if (idx == 11){ center = vec3( 4.95, 0.13, 4.45);  radius = 2.10; tiltX = -0.03; tiltZ = -0.03; cup = 0.16; lobes = 12.0; ruffle = 0.08; phase = 5.6; aerial = 0.0; }
+  else if (idx == 12){ center = vec3(-3.85, 0.12, -5.85); radius = 2.85; tiltX =  0.02; tiltZ = 0.03;  cup = 0.21; lobes = 15.0; ruffle = 0.11; phase = 0.6; aerial = 0.0; }
+  else               { center = vec3( 4.45, 0.12, -5.25); radius = 2.60; tiltX =  0.02; tiltZ = -0.02; cup = 0.20; lobes = 14.0; ruffle = 0.10; phase = 2.4; aerial = 0.0; }
+}
+
+vec3 rotXZ(vec3 v, float tx, float tz) {
+  float cx = cos(tx), sx = sin(tx);
+  float cz = cos(tz), sz = sin(tz);
+  vec3 a = vec3(v.x, v.y * cx - v.z * sx, v.y * sx + v.z * cx);
+  return vec3(a.x * cz - a.y * sz, a.x * sz + a.y * cz, a.z);
+}
+
+void main() {
+  int id = gl_VertexID;
+  float dSeed = hash11(float(id) * 0.0193 + 2.71);
+  vec3 worldPos;
+  float shadeT = 0.35;
+  float worldSize = 0.025;
+  float emission = 0.0;
+  float vOut = 0.5;
+
+  if (id < 252000) {
+    // 14 sculpted lotus pads × 18,000 digits each (monochromatic rose-quartz shadows & luminous ribs!)
+    int padIdx = id / 18000;
+    int lid = id - padIdx * 18000;
+    vec3 ctr; float rad, tx, tz, cup, lobes, ruff, ph, aerial;
+    getPadSpec(padIdx, ctr, rad, tx, tz, cup, lobes, ruff, ph, aerial);
+
+    float rNorm, theta;
+    float isVein = 0.0;
+    float isRim = 0.0;
+    float veins = 26.0;
+
+    if (lid < 14800) {
+      // Velvet lamina fill via R2 quasi-random polar disc
+      float a = fract(float(lid) * 0.7548776662466927 + ph * 0.1);
+      float b = fract(float(lid) * 0.5698402909980532 + float(padIdx) * 0.13);
+      rNorm = sqrt(b);
+      theta = a * TAU;
+      float va = mod(theta + ph, TAU / veins);
+      float vd = abs(va - PI / veins) / (PI / veins);
+      isVein = step(0.90, vd) * smoothstep(0.05, 0.15, rNorm);
+    } else if (lid < 16800) {
+      // Glowing dichotomous cathedral veins visible from beneath!
+      int vid = lid - 14800;
+      int vIdx = vid % 26;
+      float tV = float(vid / 26) / 76.0;
+      rNorm = clamp(tV, 0.02, 0.99);
+      float baseTh = float(vIdx) / veins * TAU - ph;
+      float fork = rNorm > 0.60 ? (float((vid / 26) & 1) * 2.0 - 1.0) * ((rNorm - 0.60) / 0.40) * (PI / veins) * 0.55 : 0.0;
+      theta = baseTh + fork;
+      isVein = 1.0;
+    } else {
+      // Ruffled luminous margin rim
+      rNorm = 0.985 + 0.015 * dSeed;
+      theta = float(lid - 16800) / 1200.0 * TAU;
+      isRim = 1.0;
+    }
+
+    float edgeWarp = 1.0 + 0.055 * sin(theta * 3.0 + ph) + 0.035 * cos(theta * 5.0 - ph * 1.4);
+    float r = rNorm * rad * edgeWarp;
+    float ly = pow(max(rNorm, 0.0), 1.55) * cup + pow(max(rNorm, 0.0), 2.3) * ruff * sin(theta * lobes + ph) - isVein * (1.0 - rNorm) * 0.02;
+    vec3 lp = rotXZ(vec3(cos(theta) * r, ly, sin(theta) * r), tx, tz);
+    worldPos = ctr + lp;
+    worldPos.y += sin(uTime * 0.58 + ph) * 0.032 * uMotion + sin(uTime * 0.95 + theta * 3.0 + ph) * 0.022 * pow(rNorm, 1.8) * uMotion;
+    if (aerial > 0.5) worldPos += stemSway(worldPos.y * 0.62, uTime * 0.85, uMotion) * 0.55;
+
+    // Monochromatic rose-velvet leaves (deeper rosewood body so blush flower blazes above them!)
+    float underGlow = aerial * smoothstep(0.0, 0.9, rNorm) * 0.14;
+    float bloomBounce = exp(-length(worldPos.xz) * 0.34) * uBloom * 0.24 * smoothstep(0.3, 1.9, worldPos.y);
+    shadeT = 0.12 + rNorm * 0.26 + isVein * 0.24 + isRim * 0.30 + underGlow + bloomBounce + (dSeed - 0.5) * 0.10;
+    emission = isRim * 0.12 + isVein * 0.07;
+    worldSize = isRim > 0.5 ? 0.028 : 0.027;
+    vOut = rNorm;
+  } else if (id < 296000) {
+    // Tall graceful helical main lotus stem (44,000 silky rose-wine digits + nodal rings!)
+    int sid = id - 252000;
+    vec2 uv = hash21(float(sid) * 0.213 + 3.4);
+    float t = uv.y;
+    vec3 p = mainStemSpine(t);
+    float nodeBump = exp(-pow((t - 0.26) / 0.018, 2.0))
+                   + exp(-pow((t - 0.54) / 0.018, 2.0))
+                   + exp(-pow((t - 0.78) / 0.018, 2.0));
+    float rad = mix(0.135, 0.098, t) * (1.0 + nodeBump * 0.17);
+    float ang = uv.x * TAU + t * TAU * 3.0;
+    worldPos = p + vec3(cos(ang) * rad, 0.0, sin(ang) * rad) + stemSway(p.y, uTime, uMotion);
+    float rim = abs(dot(normalize(vec3(cos(ang), 0.0, sin(ang))), normalize(uCamPos - worldPos)));
+    shadeT = 0.14 + t * 0.28 + (1.0 - rim) * 0.24 + nodeBump * 0.12 + (dSeed - 0.5) * 0.10;
+    emission = nodeBump * 0.06 + 0.01;
+    worldSize = 0.022;
+    vOut = t;
+  } else {
+    // 14 descending petioles + 6 submerged silky root ribbons (44,000 digits)
+    int pid = id - 296000;
+    if (pid < 28000) {
+      int padIdx = pid / 2000;
+      int lid = pid - padIdx * 2000;
+      vec3 ctr; float rad, tx, tz, cup, lobes, ruff, ph, aerial;
+      getPadSpec(padIdx, ctr, rad, tx, tz, cup, lobes, ruff, ph, aerial);
+      vec2 uv = hash21(float(pid) * 0.197 + 5.1);
+      float t = uv.y;
+      vec3 top = ctr;
+      vec3 bot = vec3(ctr.x * 0.62, -1.35, ctr.z * 0.62);
+      vec3 p = mix(bot, top, t);
+      p.x += sin(t * PI) * 0.20 * (padIdx % 2 == 0 ? 1.0 : -1.0);
+      p.z += sin(t * PI) * 0.14;
+      float pr = mix(0.058, 0.044, t);
+      float ang = uv.x * TAU;
+      worldPos = p + vec3(cos(ang) * pr, 0.0, sin(ang) * pr);
+      shadeT = 0.10 + t * 0.22 + (dSeed - 0.5) * 0.08;
+      worldSize = 0.021;
+      vOut = t;
+    } else {
+      int rid = pid - 28000;
+      int rIdx = rid % 6;
+      float t = fract(float(rid) * 0.7548776662);
+      float ra = float(rIdx) / 6.0 * TAU + 0.4;
+      vec3 base = mainStemSpine(0.32);
+      float spread = pow(t, 1.05) * 2.8;
+      worldPos = base + vec3(
+        cos(ra) * spread + sin(t * 5.0 + float(rIdx)) * 0.22,
+        -0.35 - t * 2.1,
+        sin(ra) * spread + cos(t * 4.0 + float(rIdx)) * 0.18
+      );
+      shadeT = 0.08 + (1.0 - t) * 0.18;
+      worldSize = 0.024;
+      vOut = t;
+    }
+  }
+
+  if (uIsReflection > 0.5) {
+    if (worldPos.y < 0.05) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    worldPos.y = -worldPos.y * 0.94 - 0.02;
+    shadeT *= 0.42;
+    emission *= 0.15;
+  }
+
+  float camDist = length(uCamPos - worldPos);
+  float ptPx = clamp(worldSize * uPxFactor / max(0.25, camDist), 1.3, 44.0);
+  vDigit = pickDigit(dSeed, vOut, uTime, uMotion);
+  vShade = clamp(shadeT, 0.02, 1.0);
+  vPointPx = ptPx;
+  vAlpha = uIsReflection > 0.5 ? 0.36 : 0.94;
+  vCamDist = camDist;
+  vEmission = emission;
+
+  gl_PointSize = ptPx;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// PASS 4: 240,000 concentric mirror-pond water ripple digits
+// -----------------------------------------------------------------------------
+export const WATER_VERT = `#version 300 es
+precision highp float;
+${GLSL_COMMON}
+
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform float uMotion;
+uniform float uBloom;
+uniform float uPxFactor;
+
+out float vDigit;
+out float vShade;
+out float vPointPx;
+out float vAlpha;
+out float vCamDist;
+out float vEmission;
+
+void main() {
+  int id = gl_VertexID;
+  // Concentric logarithmic rings with silky wave ripples out to r = 22!
+  int ring = id / 1500;
+  int col = id - ring * 1500;
+  float rf = (float(ring) + 0.5) / 160.0;
+  float rad = 0.25 + pow(rf, 1.52) * 22.0;
+  float dSeed = hash11(float(id) * 0.0137 + 8.9);
+  float az = (float(col) + fract(float(ring) * 0.618033)) / 1500.0 * TAU + (dSeed - 0.5) * 0.015;
+
+  float w1 = sin(rad * 2.5 - uTime * 1.15 * uMotion) * 0.042 * exp(-rad * 0.11);
+  float w2 = cos(rad * 4.8 - uTime * 1.85 * uMotion + az * 3.0) * 0.014 * exp(-rad * 0.14);
+  float y = w1 + w2;
+  vec3 worldPos = vec3(cos(az) * rad, y, sin(az) * rad);
+
+  float crest = 0.5 + 0.5 * sin(rad * 2.5 - uTime * 1.15 * uMotion);
+  float bloomReflect = exp(-rad * 0.19) * (0.34 + 0.56 * uBloom);
+  float shadeT = 0.09 + crest * 0.20 + bloomReflect * 0.48 + (dSeed - 0.5) * 0.08;
+
+  float edgeFade = smoothstep(22.0, 5.5, rad);
+  float camDist = length(uCamPos - worldPos);
+  float worldSize = mix(0.026, 0.085, rf);
+  float ptPx = clamp(worldSize * uPxFactor / max(0.3, camDist), 1.2, 42.0);
+
+  vDigit = pickDigit(dSeed, rf, uTime, uMotion);
+  vShade = clamp(shadeT, 0.02, 1.0);
+  vPointPx = ptPx;
+  vAlpha = (0.32 + 0.34 * crest + 0.24 * bloomReflect) * edgeFade;
+  vCamDist = camDist;
+  vEmission = bloomReflect * 0.18 * crest;
+
+  gl_PointSize = ptPx;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// PASS 5: 380,000 additive celestial ribbons, clouds, heart motes & caustics!
+// -----------------------------------------------------------------------------
+export const HEAVEN_VERT = `#version 300 es
+precision highp float;
+${GLSL_COMMON}
+
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform float uMotion;
+uniform float uBloom;
+uniform float uPxFactor;
+
+out float vDigit;
+out float vShade;
+out float vPointPx;
+out float vAlpha;
+out float vCamDist;
+out float vEmission;
+
+void main() {
+  int id = gl_VertexID;
+  float dSeed = hash11(float(id) * 0.0271 + 11.4);
+  vec2 rr = hash21(float(id) * 0.0513 + 1.9);
+  vec3 worldPos;
+  float shadeT = 0.85;
+  float alpha = 0.12;
+  float worldSize = 0.032;
+  float v = 0.5;
+
+  if (id < 180000) {
+    // 6 soaring logarithmic silk aurora ribbons sweeping around the sanctuary!
+    int ribIdx = id % 6;
+    int lid = id / 6;
+    float t = float(lid) / 30000.0;
+    v = t;
+    float turns = 1.65;
+    float az = float(ribIdx) / 6.0 * TAU + t * TAU * turns + uTime * 0.045 * uMotion;
+    float rad = mix(2.8, 12.2, pow(t, 0.72)) + sin(t * PI * 4.0 + float(ribIdx)) * 0.85;
+    float y = mix(0.35, 8.8, pow(t, 0.92)) + cos(t * PI * 3.0 + float(ribIdx) * 1.4) * 0.55;
+    // Ribbon width & feather
+    float bandW = (rr.x - 0.5) * (0.45 + 1.15 * sin(t * PI));
+    float bandH = (rr.y - 0.5) * (0.28 + 0.55 * sin(t * PI));
+    worldPos = vec3(cos(az) * (rad + bandW), y + bandH, sin(az) * (rad + bandW));
+    float fade = sin(t * PI) * smoothstep(0.0, 0.25, uBloom * 0.85 + 0.15);
+    shadeT = 0.64 + 0.34 * t + (dSeed - 0.5) * 0.12;
+    alpha = (0.045 + 0.095 * fade) * (1.0 - abs(rr.x - 0.5) * 1.6);
+    worldSize = 0.030 + rr.y * 0.024;
+  } else if (id < 280000) {
+    // Soft translucent rose-quartz heaven cloud sanctuary veil surrounding the bloom!
+    int cid = id - 180000;
+    vec2 c2 = hash21(float(cid) * 0.173 + 6.7);
+    float bank = float(cid % 5);
+    float az = c2.x * TAU + uTime * 0.015 * uMotion * (mod(bank, 2.0) == 0.0 ? 1.0 : -1.0);
+    float rad = 7.5 + c2.y * 13.5;
+    float y = 2.0 + bank * 1.55 + (dSeed - 0.5) * 1.8 + sin(az * 3.0 + bank) * 0.9;
+    worldPos = vec3(cos(az) * rad, y, sin(az) * rad);
+    shadeT = 0.72 + 0.26 * (bank / 4.0) + (dSeed - 0.5) * 0.10;
+    alpha = 0.038 + 0.038 * sin(uTime * 0.3 + float(cid) * 0.001);
+    worldSize = 0.055 + c2.y * 0.055;
+    v = bank / 4.0;
+  } else if (id < 350000) {
+    // 70,000 delicate luminous pearl motes ascending heavenward from the open lotus heart!
+    int mid = id - 280000;
+    vec2 m2 = hash21(float(mid) * 0.291 + 4.4);
+    float rise = fract(m2.y + uTime * (0.022 + 0.035 * dSeed) * uMotion);
+    v = rise;
+    float az = m2.x * TAU + rise * 1.2;
+    float rad = 0.22 + pow(dSeed, 0.78) * (2.6 + rise * 4.2);
+    worldPos = mainStemSpine(1.0) + vec3(cos(az) * rad, 0.15 + rise * 6.8, sin(az) * rad);
+    shadeT = 0.80 + 0.20 * sin(rise * PI);
+    alpha = sin(rise * PI) * (0.06 + 0.16 * uBloom);
+    worldSize = 0.020 + dSeed * 0.026;
+  } else {
+    // 30,000 submerged wine-rose caustic motes shimmering beneath the mirror water
+    int cid = id - 350000;
+    vec2 c2 = hash21(float(cid) * 0.157 + 12.1);
+    float rad = 0.5 + sqrt(c2.x) * 14.0;
+    float az = c2.y * TAU;
+    worldPos = vec3(
+      cos(az) * rad + sin(uTime * 0.28 + dSeed * 20.0) * 0.2 * uMotion,
+      -0.18 - dSeed * 2.4,
+      sin(az) * rad + cos(uTime * 0.22 + dSeed * 15.0) * 0.2 * uMotion
+    );
+    shadeT = 0.36 + 0.28 * (1.0 - dSeed);
+    alpha = 0.08 + 0.08 * sin(uTime * 0.9 + dSeed * 30.0);
+    worldSize = 0.034;
+  }
+
+  float camDist = length(uCamPos - worldPos);
+  // Gently soften ultra-close dust right on the camera lens
+  float nearFade = smoothstep(0.55, 1.85, camDist);
+  float ptPx = clamp(worldSize * uPxFactor / max(0.3, camDist), 1.2, 42.0);
+  vDigit = pickDigit(dSeed, v, uTime, uMotion);
+  vShade = clamp(shadeT, 0.05, 1.0);
+  vPointPx = ptPx;
+  vAlpha = alpha * nearFade;
+  vCamDist = camDist;
+  vEmission = 0.25;
+
+  gl_PointSize = ptPx;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// SHARED FRAGMENT SHADER — Silk dot from afar -> Razor-sharp SDF digits zoomed in!
+// -----------------------------------------------------------------------------
+export const SILK_DIGIT_FRAG = `#version 300 es
+precision highp float;
+${GLSL_COMMON}
 
 uniform sampler2D uSdfAtlas;
-uniform vec3 uThemeWeights;
+uniform float uAdditive; // 0 = opaque depth cutout (velvet solid), 1 = additive heaven glow
+
+in float vDigit;
+in float vShade;
+in float vPointPx;
+in float vAlpha;
+in float vCamDist;
+in float vEmission;
 
 out vec4 outColor;
 
 void main() {
-  vec2 localUv = clamp(vCorner + 0.5, 0.04, 0.96);
-  float atlasU = (floor(vDigit + 0.5) + localUv.x) * 0.1;
-  float sd = texture(uSdfAtlas, vec2(atlasU, localUv.y)).r;
-  // Slightly softer luminous halo around pollen & dew glints
-  float glyph = smoothstep(0.32, 0.58, sd);
-  float halo = smoothstep(0.55, 0.0, length(vCorner)) * 0.25;
-  float mask = clamp(glyph + halo, 0.0, 1.0);
-  if (mask < 0.04 || vAlpha < 0.02) discard;
+  vec2 pc = gl_PointCoord;
+  float dCenter = length(pc - 0.5) * 2.0;
 
-  vec3 col;
-  if (vFlag > 9.5 && vFlag < 10.5) {
-    // Dew glint pearl-cyan
-    col = mix(vec3(0.95, 0.98, 1.25), vec3(0.45, 0.62, 0.68), uThemeWeights.z);
-  } else if (vFlag > 8.5 && vFlag < 9.5) {
-    // Golden pollen mote
-    col = vec3(1.18, 0.90, 0.44) * uThemeWeights.x
-        + vec3(0.75, 0.96, 1.15) * uThemeWeights.y
-        + vec3(0.76, 0.50, 0.12) * uThemeWeights.z;
-  } else if (vFlag > 7.5 && vFlag < 8.5) {
-    // Underwater teal caustic
-    col = vec3(0.24, 0.68, 0.66) * uThemeWeights.x
-        + vec3(0.28, 0.72, 0.92) * uThemeWeights.y
-        + vec3(0.20, 0.44, 0.42) * uThemeWeights.z;
-  } else {
-    // Atmospheric mist dust
-    col = vec3(0.62, 0.72, 0.78) * uThemeWeights.x
-        + vec3(0.45, 0.78, 0.95) * uThemeWeights.y
-        + vec3(0.48, 0.44, 0.40) * uThemeWeights.z;
+  // Seamless zoom reveal:
+  //   <= 4.2px (wide heaven view): creamy silk dot (ZERO visible numbers!)
+  //   4.2..11.5px (mid zoom): crystalline numeral texture awakens
+  //   >= 11.5px (zoomed in): razor-sharp Euclidean SDF digit 0–9!
+  float reveal = smoothstep(4.2, 11.5, vPointPx);
+  float silkDisc = smoothstep(1.0, 0.14, dCenter);
+
+  float mask = silkDisc;
+  if (reveal > 0.01) {
+    vec2 localUv = clamp(pc, 0.03, 0.97);
+    float atlasU = (floor(vDigit + 0.5) + localUv.x) * 0.1;
+    // Flip Y for gl_PointCoord top-down -> WebGL bottom-up atlas
+    float sd = texture(uSdfAtlas, vec2(atlasU, 1.0 - localUv.y)).r;
+    float fw = clamp(fwidth(sd) * 0.85, 0.025, 0.22);
+    float glyphAlpha = smoothstep(0.45 - fw, 0.45 + fw, sd);
+    mask = mix(silkDisc, glyphAlpha, reveal);
   }
 
-  outColor = vec4(col * mask * vAlpha, mask * vAlpha);
+  float a = mask * vAlpha;
+  vec3 col = lotusRamp(vShade) * (1.0 + vEmission);
+
+  if (uAdditive > 0.5) {
+    if (a < 0.006) discard;
+    outColor = vec4(col * a, a);
+  } else {
+    if (mask < 0.34) discard;
+    // Atmospheric rose-quartz horizon mist softly embraces far geometry
+    vec3 fogCol = vec3(0.095, 0.022, 0.048);
+    float fog = smoothstep(10.0, 32.0, vCamDist) * 0.78;
+    col = mix(col, fogCol, fog);
+    outColor = vec4(col, a);
+  }
 }
 `;
 
@@ -755,12 +955,12 @@ export const BRIGHT_PASS_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uScene;
-uniform float uThreshold;
 out vec4 outColor;
 void main() {
   vec3 c = texture(uScene, vUv).rgb;
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float soft = smoothstep(uThreshold - 0.18, uThreshold + 0.35, lum);
+  // Soft heavenly bloom kiss around pearlescent heart & sunlit edges
+  float soft = smoothstep(0.48, 1.18, lum);
   outColor = vec4(c * soft, 1.0);
 }
 `;
@@ -769,7 +969,7 @@ export const BLUR_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uTex;
-uniform vec2 uDir; // texel offset direction
+uniform vec2 uDir;
 out vec4 outColor;
 void main() {
   vec3 sum = texture(uTex, vUv).rgb * 0.227027;
@@ -787,8 +987,6 @@ in vec2 vUv;
 uniform sampler2D uScene;
 uniform sampler2D uBloomTex;
 uniform float uTime;
-uniform float uBloomStrength;
-uniform vec3 uThemeWeights;
 out vec4 outColor;
 
 vec3 acesToneMap(vec3 x) {
@@ -807,44 +1005,21 @@ float hash12(vec2 p) {
 }
 
 void main() {
-  // Micro radial chromatic dispersion only near far corners for genuine lens optics
   vec2 fromC = vUv - 0.5;
-  float r2 = dot(fromC, fromC);
-  float disp = r2 * 0.0022 * (1.0 - uThemeWeights.z);
-  vec3 sceneCol;
-  sceneCol.r = texture(uScene, vUv + fromC * disp).r;
-  sceneCol.g = texture(uScene, vUv).g;
-  sceneCol.b = texture(uScene, vUv - fromC * disp).b;
-
+  vec3 sceneCol = texture(uScene, vUv).rgb;
   vec3 bloomCol = texture(uBloomTex, vUv).rgb;
-  // Disable heavy additive glow on Porcelain botanical print mode!
-  float glowAmt = uBloomStrength * mix(1.0, 0.0, uThemeWeights.z);
-  vec3 hdr = sceneCol + bloomCol * glowAmt;
 
-  // ACES filmic tone mapping (dark modes) vs faithful paper preservation (Porcelain)
-  vec3 mappedDark = acesToneMap(hdr * 1.02);
-  // Subtle cinematic split-tone: deep teal shadows + gentle champagne-warm highlights
-  float lum = dot(mappedDark, vec3(0.2126, 0.7152, 0.0722));
-  vec3 tealShadow = vec3(-0.008, 0.004, 0.012);
-  vec3 warmHigh = vec3(0.012, 0.006, -0.004);
-  mappedDark = clamp(mappedDark + tealShadow * (1.0 - lum) * 0.65 + warmHigh * lum * 0.6, 0.0, 1.0);
+  // Ethereal heavenly halation without blowing out delicate pink-pearl petal folds!
+  vec3 hdr = sceneCol + bloomCol * 0.36;
+  vec3 mapped = acesToneMap(hdr * 1.04);
 
-  vec3 mappedPaper = clamp(hdr, 0.0, 1.0);
-  // Gentle curve contrast on paper print
-  mappedPaper = pow(mappedPaper, vec3(0.98));
+  // Subtle pure-monochrome rose grading cohesion
+  float vig = smoothstep(1.05, 0.28, length(fromC * vec2(1.02, 1.12)));
+  mapped *= mix(0.76, 1.0, vig);
 
-  vec3 col = mix(mappedDark, mappedPaper, uThemeWeights.z);
+  // Whisper-clean dithering (0.5%) prevents gradient banding on silky clouds
+  mapped = clamp(mapped + (hash12(gl_FragCoord.xy + fract(uTime * 0.37) * 100.0) - 0.5) * 0.005, 0.0, 1.0);
 
-  // Subtle radial vignette framing the lotus cleanly
-  float vig = smoothstep(0.95, 0.30, length(fromC * vec2(1.05, 1.15)));
-  col *= mix(mix(0.72, 1.0, vig), mix(0.94, 1.0, vig), uThemeWeights.z);
-
-  // Whisper-fine organic film grain (0.8%) kills gradient banding without speckling darks!
-  float grain = (hash12(gl_FragCoord.xy + fract(uTime * 0.73) * 100.0) - 0.5) * 0.008;
-  col = clamp(col + grain, 0.0, 1.0);
-
-  // Gamma encode to sRGB for display
-  col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
-  outColor = vec4(col, 1.0);
+  outColor = vec4(pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }
 `;

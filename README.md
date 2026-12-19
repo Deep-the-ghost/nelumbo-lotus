@@ -1,34 +1,28 @@
-# Nelumbo — A Lotus Built from Digits
+# Nelumbo
 
-An interactive design and creative engineering showcase built entirely in pure WebGL2 with zero external libraries. Every element in the 3D scene—petals, calyx sepals, veined lotus pads, hollow stem, submerged roots, seed pod, golden stamens, concentric water ripples, mirror reflection, dew sparkles, and pollen—is constructed exclusively out of densely packed, shaded digits (`0–9`).
+A pure, zero-text WebGL2 sanctuary: a monumental sacred lotus sculpted entirely from **2.26 million unique** (**2.48 million rendered** per frame with reflection) floating digits across dozens of monochromatic rose-to-pearl shades.
+
+From afar, the digits fuse into smooth, luminous velvet silk. Zoom in and millions of crisp signed-distance numerals (`0–9`) emerge across every petal, vein, stamen, ripple, and cloud ribbon.
 
 Live site: https://deep-the-ghost.github.io/nelumbo-lotus/
 
-## Highlights
+## Architecture
 
-- **Bottom-to-crown opening choreography**: starts low above the water looking up under the veined undersides of elevated lotus pads, climbs past parting sepals as 44 petals unfold in golden-angle waves, crests overhead into the golden Fibonacci heart, and pulls back into a serene reflected tracking orbit.
-- **Runtime Euclidean SDF typography** (`src/sdf-atlas.js`): generates a `1280×128` signed-distance atlas for digits `0–9` in the browser so contours stay sharp from wide silhouettes to macro close-ups.
-- **79,734 unique GPU-instanced numerals** (`111,308` drawn per frame with planar water reflection) generated procedurally in `src/lotus-geometry.js`:
-  - `39,206` petal & calyx sepal digits across 5 whorls
-  - `22,922` floating and aerial lotus pad digits with 22 dichotomous veins
-  - `10,314` concentric water ripple digits
-  - `2,652` main stem, petiole, and submerged root digits
-  - `2,592` stamen filament and anther digits (216 filaments)
-  - `1,802` flat-topped seed pod digits with 19 recessed carpel chambers
-  - `1,374` ambient pollen, dew glint, caustic, and mist digits
-- **Multi-pass WebGL2 optics** (`src/shaders.js`, `src/engine.js`): `RGBA16F` offscreen rendering (with automatic `RGBA8` fallback), backlit subsurface translucency, ripple-distorted mirror reflection, bright-pass separable Gaussian bloom, ACES filmic tone mapping, and subtle film grain.
-- **Live Studio controls**: switch between **Nocturne**, **Blueprint**, and **Porcelain** themes; swap numeric streams (**Digits 0–9**, **Binary 0–1**, **Fibonacci**, **Primes**); scrub bloom phase and glyph weight; jump between 5 camera viewpoints; orbit freely; or export a PNG still.
-- **Accessibility**: tiered `prefers-reduced-motion` support, live Pause/Play control, visible keyboard focus, and responsive desktop/mobile framing.
+- **Zero vertex buffers (`gl_VertexID` GPU generation)** — all 2,484,000 live 3D digits are computed parametrically straight inside GLSL ES 3.00 shaders (`src/shaders.js`), keeping the entire standalone app to `77.4 KB` (`dist/index.html`) with zero external dependencies.
+  - `1,120,000` petal & calyx sepal digits (`64` petals across `6` concentric series)
+  - `380,000` floating heavenly aurora ribbons, cloud veil banks, rising heart motes, and submerged caustics
+  - `340,000` canopy lotus pad digits (`14` pads with `26` dichotomous veins), tall helical stem, petioles, and roots
+  - `240,000` concentric mirror-pond ripple digits
+  - `180,000` core digits (`360` arched stamen filaments, anthers, and a `27`-chamber Fibonacci seed pod)
+  - `224,000` inverted planar water reflection digits beneath the surface
+- **Seamless optical zoom reveal** (`src/sdf-atlas.js`, `src/shaders.js`): soft Gaussian silk dots at wide viewing distances smoothly crossfade into a runtime `1280×128` 2D Euclidean signed-distance atlas (`0–9`) as you zoom in (`dist` from `19.5` down to `0.55`).
+- **Single-hue heavenly palette**: linear-light monochromatic sacred lotus rose ramp spanning deep velvet wine-mulberry shadows through dusty rose, sakura blush, quartz, and radiant pearl-ivory with ACES filmic tone mapping and 3-octave separable bloom.
 
-## Controls
+## Interaction
 
-- **Drag** on canvas to enter free orbit; **scroll wheel** to zoom in orbit mode
-- `Space` — Pause or play animation
-- `R` — Replay opening bloom sequence
-- `O` — Toggle free orbit
-- `G` — Hide/show editorial text (gallery mode)
-- `1–5` — Camera presets (`Under leaves`, `Rising stem`, `Petal profile`, `Crown core`, `Wide mirror`)
-- `Esc` — Return to guided interface
+- **Drag** to orbit, **scroll / pinch** to zoom deep into individual digits
+- **Double-click** (or press `R`) to replay the opening bottom-to-crown bloom
+- `Space` to pause/play
 
 ## Local Build
 
@@ -37,9 +31,3 @@ Requires Node.js 22+ (no `npm install` needed):
 ```sh
 node build.mjs
 ```
-
-This bundles `src/`, `styles.css`, `index.html`, and the embedded SIL OFL variable fonts into a single offline-ready `dist/index.html`.
-
-## Credits & Licensing
-
-Typography uses **Familjen Grotesk** and **Instrument Sans** under the SIL Open Font License 1.1 (`fonts/*/OFL.txt` and `dist/OFL-*.txt`). All geometry, shaders, and rendering code are authored directly in WebGL2 with zero external runtime dependencies.
