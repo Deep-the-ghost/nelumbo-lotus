@@ -9,7 +9,7 @@ import { startChrome, CPU_GL, openTab } from "../.agents/skills/taste-skill/scri
 
 const root = path.resolve(import.meta.dirname);
 const distDir = path.join(root, "dist");
-const outDir = path.join(root, "captures_v2");
+const outDir = path.join(root, "captures_v3");
 mkdirSync(outDir, { recursive: true });
 
 const htmlBuf = readFileSync(path.join(distDir, "index.html"));
